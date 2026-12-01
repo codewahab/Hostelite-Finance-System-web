@@ -13,7 +13,6 @@ from app import (
     load_money_owed,
     save_money_owed,
     load_splits,
-    save_splits,
     load_rooms,
     save_rooms,
     load_allowance,
@@ -23,13 +22,12 @@ from app import (
     init_user_storage,
     normalize_person_name,
     calculate_money_owed_stats,
-    get_monthly_report_data
+    get_monthly_report_data,
+    build_split_plan,
+    create_shared_expense_records,
+    new_form_token,
 )
-from pdf_generator import (
-    generate_monthly_report_pdf,
-    generate_expense_pdf,
-    generate_split_bill_pdf
-)
+from pdf_generator import generate_monthly_report_pdf
 from unittest.mock import patch, MagicMock
 from app import oauth, find_user_by_google_id, find_user_by_email
 
@@ -257,7 +255,7 @@ class HosteliteSystemTests(unittest.TestCase):
         self.assertIn(b"valid positive amount", res.data)
 
     # ---------------------------------------------------------
-    # TEST 8: Room creation and management in rooms.json
+    # TEST 8: Room creation, editing, deletion inside Money Owed
     # ---------------------------------------------------------
     def test_08_room_management(self):
         save_rooms([])
@@ -265,8 +263,12 @@ class HosteliteSystemTests(unittest.TestCase):
         res = self.client.post("/rooms/add", data={
             "room_name": "Room 305",
             "members": " ali, saad , HAMZA , ali "  # has whitespace, mixed cases, duplicates
-        }, follow_redirects=True)
-        self.assertEqual(res.status_code, 200)
+        })
+        self.assertEqual(res.status_code, 302)
+        loc = res.headers.get("Location", "")
+        self.assertIn("/money-owed", loc)
+        self.assertIn("panel=rooms", loc)
+        self.assertNotIn("/split-expense", loc)
 
         rooms = load_rooms()
         self.assertEqual(len(rooms), 1)
@@ -274,17 +276,32 @@ class HosteliteSystemTests(unittest.TestCase):
         # Should deduplicate and normalize casing
         self.assertEqual(rooms[0]["members"], ["Ali", "Saad", "Hamza"])
 
+        room_id = rooms[0]["id"]
+        res_edit = self.client.post(f"/rooms/edit/{room_id}", data={
+            "room_name": "Room 305-B",
+            "members": "Ali, Bilal"
+        })
+        self.assertEqual(res_edit.status_code, 302)
+        self.assertIn("panel=rooms", res_edit.headers.get("Location", ""))
+        rooms = load_rooms()
+        self.assertEqual(rooms[0]["name"], "Room 305-B")
+        self.assertEqual(rooms[0]["members"], ["Ali", "Bilal"])
+
+        res_del = self.client.post(f"/rooms/delete/{room_id}")
+        self.assertEqual(res_del.status_code, 302)
+        self.assertIn("panel=rooms", res_del.headers.get("Location", ""))
+        self.assertEqual(len(load_rooms()), 0)
+
     # ---------------------------------------------------------
-    # TEST 9: Split Bill Mode A (Equal split with room)
+    # TEST 9: Split Expense Mode A (Equal split with room)
     # ---------------------------------------------------------
     def test_09_split_bill_mode_a_room_equal(self):
         save_rooms([{"id": 1, "name": "Room 204", "members": ["Ali", "Saad"]}])
         save_money_owed([])
         save_expenses([])
-        save_splits([])
 
         # "You" paid Rs. 3,000 for You, Ali, Saad (Rs. 1,000 each)
-        res = self.client.post("/split-expense", data={
+        res = self.client.post("/money-owed/split", data={
             "title": "Mess Dinner",
             "total_amount": "3000",
             "payer": "You",
@@ -292,10 +309,8 @@ class HosteliteSystemTests(unittest.TestCase):
             "split_type": "equal",
             "date": "2026-10-17",
             "room_participants": ["You", "Ali", "Saad"],
-            "sync_money_owed": "yes",
             "sync_expense": "yes",
             "expense_category": "Food",
-            "save_history": "yes"
         }, follow_redirects=True)
         self.assertEqual(res.status_code, 200)
 
@@ -322,15 +337,14 @@ class HosteliteSystemTests(unittest.TestCase):
         self.assertEqual(splits[0]["total_amount"], 3000.0)
 
     # ---------------------------------------------------------
-    # TEST 10: Split Bill Mode B (Custom split with other people)
+    # TEST 10: Split Expense Mode B (Custom split with other people)
     # ---------------------------------------------------------
     def test_10_split_bill_mode_b_custom(self):
         save_money_owed([])
         save_expenses([])
-        save_splits([])
 
         # Total bill Rs. 2,000. Paid by You. Custom shares: You: 800, Ali: 1200
-        res = self.client.post("/split-expense", data={
+        res = self.client.post("/money-owed/split", data={
             "title": "Grocery Run",
             "total_amount": "2000",
             "payer": "You",
@@ -339,9 +353,7 @@ class HosteliteSystemTests(unittest.TestCase):
             "custom_people": "You, Ali",
             "share_You": "800",
             "share_Ali": "1200",
-            "sync_money_owed": "yes",
             "sync_expense": "yes",
-            "save_history": "yes"
         }, follow_redirects=True)
         self.assertEqual(res.status_code, 200)
 
@@ -355,24 +367,21 @@ class HosteliteSystemTests(unittest.TestCase):
         self.assertEqual(exp[0]["amount"], 800.0)
 
     # ---------------------------------------------------------
-    # TEST 11: Split Bill where payer is EXCLUDED from participants
+    # TEST 11: Split Expense where payer is EXCLUDED from participants
     # ---------------------------------------------------------
     def test_11_split_bill_payer_excluded(self):
         save_money_owed([])
         save_expenses([])
-        save_splits([])
 
         # You paid Rs. 1,000 for Ali and Ahmed, but You did NOT participate!
-        res = self.client.post("/split-expense", data={
+        res = self.client.post("/money-owed/split", data={
             "title": "Medicines for Roommates",
             "total_amount": "1000",
             "payer": "You",
             "split_mode": "people",
             "split_type": "equal",
             "custom_people": "Ali, Ahmed",  # "You" is NOT in participants!
-            "sync_money_owed": "yes",
             "sync_expense": "yes",
-            "save_history": "yes"
         }, follow_redirects=True)
         self.assertEqual(res.status_code, 200)
 
@@ -387,7 +396,7 @@ class HosteliteSystemTests(unittest.TestCase):
         self.assertEqual(len(exp), 0)
 
     # ---------------------------------------------------------
-    # TEST 12: Split cascade deletion (Preserving manual debts)
+    # TEST 12: Split cascade deletion (Preserving manual & settled debts)
     # ---------------------------------------------------------
     def test_12_split_cascade_deletion(self):
         # Set up manual debt
@@ -395,36 +404,41 @@ class HosteliteSystemTests(unittest.TestCase):
             {"id": 9999, "person": "Hamza", "type": "they_owe_me", "amount": 400.0, "status": "Pending"}
         ])
         save_expenses([])
-        save_splits([])
 
         # Create split
-        self.client.post("/split-expense", data={
+        self.client.post("/money-owed/split", data={
             "title": "WiFi",
             "total_amount": "1200",
             "payer": "You",
             "split_mode": "people",
             "split_type": "equal",
-            "custom_people": "You, Ali",
-            "sync_money_owed": "yes",
+            "custom_people": "You, Ali, Saad",
             "sync_expense": "yes",
-            "save_history": "yes"
         }, follow_redirects=True)
 
         splits = load_splits()
         self.assertEqual(len(splits), 1)
         split_id = splits[0]["id"]
 
-        # Deleting split bill
-        res = self.client.get(f"/split-expense/delete/{split_id}", follow_redirects=True)
+        # Settle Saad's share before deleting the shared expense
+        saad_debt = next(d for d in load_money_owed() if d["person"] == "Saad")
+        self.client.post(f"/money-owed/settle/{saad_debt['id']}", data={})
+
+        # Deleting shared expense via POST
+        res = self.client.post(f"/money-owed/split/{split_id}/delete", follow_redirects=True)
         self.assertEqual(res.status_code, 200)
 
         # Split history is deleted
         self.assertEqual(len(load_splits()), 0)
-        # Generated debt to Ali is removed, but Hamza's manual debt (ID 9999) is completely intact!
+        # Pending debt to Ali is removed, Hamza's manual debt (9999) AND Saad's settled debt stay intact!
         owed = load_money_owed()
-        self.assertEqual(len(owed), 1)
-        self.assertEqual(owed[0]["id"], 9999)
-        self.assertEqual(owed[0]["person"], "Hamza")
+        self.assertEqual(len(owed), 2)
+        ids = {d["id"] for d in owed}
+        self.assertIn(9999, ids)
+        self.assertIn(saad_debt["id"], ids)
+        kept_saad = next(d for d in owed if d["id"] == saad_debt["id"])
+        self.assertEqual(kept_saad["status"], "Settled")
+        self.assertIsNone(kept_saad.get("split_id"))
         # Personal expense share from WiFi is also cleanly removed
         self.assertEqual(len(load_expenses()), 0)
 
@@ -456,15 +470,14 @@ class HosteliteSystemTests(unittest.TestCase):
         self.assertTrue(res.data.startswith(b"%PDF-1.4"))
 
     # ---------------------------------------------------------
-    # TEST 14: Split Bill Validation Experience & Form Preservation
+    # TEST 14: Split Expense Validation Experience & Form Preservation
     # ---------------------------------------------------------
     def test_14_split_bill_validation_form_preservation(self):
         save_money_owed([])
         save_expenses([])
-        save_splits([])
 
         # Submit custom split where sum of shares (1000 + 1500 = 2500) < total bill (3000)
-        res = self.client.post("/split-expense", data={
+        res = self.client.post("/money-owed/split", data={
             "title": "Room WiFi Router",
             "total_amount": "3000",
             "payer": "Ali",
@@ -474,15 +487,13 @@ class HosteliteSystemTests(unittest.TestCase):
             "custom_people": "You, Ali",
             "share_You": "1000",
             "share_Ali": "1500",
-            "sync_money_owed": "yes",
             "sync_expense": "yes",
-            "save_history": "yes"
         })
         self.assertEqual(res.status_code, 200)
         html = res.data.decode("utf-8")
         # Validation error message with exact difference
-        self.assertIn("does not equal total bill", html)
-        self.assertIn("Rs. 500.00 remains unallocated", html)
+        self.assertIn("match the total bill", html)
+        self.assertIn("Rs. 500 left over", html)
         # Form values must be preserved
         self.assertIn('value="Room WiFi Router"', html)
         self.assertIn('value="3000"', html)
@@ -490,7 +501,7 @@ class HosteliteSystemTests(unittest.TestCase):
         self.assertIn('value="You, Ali"', html)
 
         # Test over-allocated case (1500 + 2000 = 3500 > 3000)
-        res_over = self.client.post("/split-expense", data={
+        res_over = self.client.post("/money-owed/split", data={
             "title": "Room WiFi Router",
             "total_amount": "3000",
             "payer": "Ali",
@@ -503,7 +514,7 @@ class HosteliteSystemTests(unittest.TestCase):
         })
         self.assertEqual(res_over.status_code, 200)
         html_over = res_over.data.decode("utf-8")
-        self.assertIn("shares exceed total bill by Rs. 500.00", html_over)
+        self.assertIn("shares are over the total by Rs. 500", html_over)
 
     # ---------------------------------------------------------
     # TEST 15: Low Balance Warnings based on Daily Safe Spending Limit
@@ -558,14 +569,13 @@ class HosteliteSystemTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         html = res.data.decode("utf-8")
         self.assertIn("Very low daily limit", html)
-        self.assertIn("Outstanding Money to Collect", html)
+        self.assertIn("Money to Get Back", html)
         self.assertIn("Ali", html)
 
     # ---------------------------------------------------------
-    # TEST 16: Split & Expense PDF Receipts Generation & Endpoints
+    # TEST 16: Centralized Reports PDF & Removal of Individual Record PDF/Share
     # ---------------------------------------------------------
-    def test_16_split_and_expense_pdf_endpoints(self):
-        # 1. Test pure-python expense PDF generator
+    def test_16_centralized_reports_pdf_only(self):
         exp_sample = {
             "id": 8801,
             "name": "Hostel Mess Advance",
@@ -575,67 +585,59 @@ class HosteliteSystemTests(unittest.TestCase):
             "payment_method": "Cash",
             "note": "Semester mess fees"
         }
-        exp_pdf = generate_expense_pdf(exp_sample, {"amount": 25000.0})
-        self.assertIsInstance(exp_pdf, bytes)
-        self.assertTrue(exp_pdf.startswith(b"%PDF-1.4"))
-        self.assertIn(b"HOSTELITE FINANCE", exp_pdf)
-        self.assertIn(b"Hostel Mess Advance", exp_pdf)
-
-        # 2. Test expense PDF endpoints
         save_expenses([exp_sample])
-        # Inline PDF
-        res_view = self.client.get("/expense/pdf/8801")
-        self.assertEqual(res_view.status_code, 200)
-        self.assertEqual(res_view.mimetype, "application/pdf")
-        self.assertIn("inline", res_view.headers.get("Content-Disposition", ""))
-        # Attachment download
-        res_dl = self.client.get("/expense/download-pdf/8801")
-        self.assertEqual(res_dl.status_code, 200)
-        self.assertEqual(res_dl.mimetype, "application/pdf")
-        self.assertIn("attachment", res_dl.headers.get("Content-Disposition", ""))
+        save_money_owed([
+            {"id": 8802, "person": "Ali", "type": "they_owe_me", "amount": 1200.0, "date": "2026-10-19", "reason": "Dinner", "note": "", "status": "Pending"}
+        ])
 
-        # 3. Test pure-python split bill PDF generator
-        split_sample = {
-            "id": 9901,
-            "title": "Flat Electricity & Gas Bill",
-            "total_amount": 6000.0,
-            "payer": "You",
-            "date": "2026-10-19",
-            "participants": ["You", "Ali", "Ahmed"],
-            "breakdown": [
-                {"name": "You", "share": 2000.0, "is_payer": True},
-                {"name": "Ali", "share": 2000.0, "is_payer": False},
-                {"name": "Ahmed", "share": 2000.0, "is_payer": False}
-            ],
-            "who_owes_whom": [
-                "Ali owes You Rs. 2,000",
-                "Ahmed owes You Rs. 2,000"
-            ]
-        }
-        split_pdf = generate_split_bill_pdf(split_sample)
-        self.assertIsInstance(split_pdf, bytes)
-        self.assertTrue(split_pdf.startswith(b"%PDF-1.4"))
-        self.assertIn(b"HOSTELITE FINANCE", split_pdf)
-        self.assertIn(b"Flat Electricity & Gas Bill", split_pdf)
+        # Individual expense/split/statement PDF endpoints should no longer exist
+        for removed_ep in [
+            "/expense/pdf/8801",
+            "/expense/download-pdf/8801",
+            "/money-owed/split/9901/pdf",
+            "/money-owed/split/9901/download-pdf",
+            "/money-owed/statement/Ali/pdf",
+            "/money-owed/statement/Ali/download-pdf",
+        ]:
+            self.assertEqual(self.client.get(removed_ep).status_code, 404, f"Expected 404 for {removed_ep}")
 
-        # 4. Test split PDF endpoints
-        save_splits([split_sample])
-        # Inline PDF
-        res_split_view = self.client.get("/split-expense/pdf/9901")
-        self.assertEqual(res_split_view.status_code, 200)
-        self.assertEqual(res_split_view.mimetype, "application/pdf")
-        self.assertIn("inline", res_split_view.headers.get("Content-Disposition", ""))
-        # Attachment download
-        res_split_dl = self.client.get("/split-expense/download-pdf/9901")
-        self.assertEqual(res_split_dl.status_code, 200)
-        self.assertEqual(res_split_dl.mimetype, "application/pdf")
-        self.assertIn("attachment", res_split_dl.headers.get("Content-Disposition", ""))
+        # Individual views must not expose PDF or Share buttons
+        dash_html = self.client.get("/").data.decode("utf-8")
+        self.assertNotIn("shareExpenseReceipt", dash_html)
+        self.assertNotIn("/expense/download-pdf/", dash_html)
+
+        exp_html = self.client.get("/expenses").data.decode("utf-8")
+        self.assertNotIn("shareExpenseReceipt", exp_html)
+        self.assertNotIn("/expense/download-pdf/", exp_html)
+
+        mo_html = self.client.get("/money-owed").data.decode("utf-8")
+        self.assertNotIn("shareSharedExpense", mo_html)
+        self.assertNotIn("download_person_statement_pdf", mo_html)
+        self.assertNotIn("/money-owed/statement/", mo_html)
+
+        # Reports page & Reports PDF remain centralized and functional (including Money Owed totals)
+        rep_res = self.client.get("/reports?month=2026-10")
+        self.assertEqual(rep_res.status_code, 200)
+        rep_html = rep_res.data.decode("utf-8")
+        self.assertIn("/reports/download-pdf?month=2026-10", rep_html)
+        self.assertIn("https://wa.me/?text=", rep_html)
+        self.assertIn("Friends Owe You (Unpaid):</small> <strong>Rs. 1,200</strong>", rep_html)
+        self.assertNotIn("WhatsApp Report Preview", rep_html)
+        self.assertNotIn("whatsapp-preview-box", rep_html)
+
+        rep_pdf = self.client.get("/reports/download-pdf?month=2026-10")
+        self.assertEqual(rep_pdf.status_code, 200)
+        self.assertEqual(rep_pdf.mimetype, "application/pdf")
+        self.assertTrue(rep_pdf.data.startswith(b"%PDF-1.4"))
+        self.assertIn(b"HOSTELITE FINANCE", rep_pdf.data)
+        self.assertIn(b"Money Owed \\(Remaining Amount\\)", rep_pdf.data)
+        self.assertIn(b"Rs. 1,200", rep_pdf.data)
 
     # ---------------------------------------------------------
     # TEST 17: Application Branding Standardized to Hostelite Finance
     # ---------------------------------------------------------
     def test_17_app_branding_hostelite_finance(self):
-        endpoints = ["/", "/expenses", "/split-expense", "/money-owed", "/reports", "/set-allowance", "/add-expense"]
+        endpoints = ["/", "/expenses", "/money-owed", "/money-owed?panel=split", "/reports", "/set-allowance", "/add-expense"]
         for ep in endpoints:
             res = self.client.get(ep)
             self.assertEqual(res.status_code, 200)
@@ -759,7 +761,7 @@ class HosteliteSystemTests(unittest.TestCase):
     def test_20_unauthenticated_access_redirects(self):
         app.config["TEST_ACTIVE_USER_ID"] = None
         c = app.test_client()  # No session
-        protected_endpoints = ["/", "/expenses", "/money-owed", "/split-expense", "/reports", "/set-allowance", "/backup-data"]
+        protected_endpoints = ["/", "/expenses", "/money-owed", "/money-owed/split", "/reports", "/set-allowance", "/backup-data"]
         for ep in protected_endpoints:
             res = c.get(ep)
             self.assertEqual(res.status_code, 302)
@@ -1004,13 +1006,254 @@ class HosteliteSystemTests(unittest.TestCase):
     # ---------------------------------------------------------
     def test_30_apple_touch_icon_links(self):
         app.config["TEST_ACTIVE_USER_ID"] = 999999
-        endpoints = ["/", "/expenses", "/money-owed", "/split-expense", "/reports", "/set-allowance"]
+        endpoints = ["/", "/expenses", "/money-owed", "/money-owed?panel=split", "/reports", "/set-allowance"]
         for ep in endpoints:
             res = self.client.get(ep)
             html = res.data.decode("utf-8")
             self.assertIn('rel="icon"', html)
             self.assertIn('rel="apple-touch-icon"', html)
 
+
+
+    # ---------------------------------------------------------
+    # TEST 31: Person ledger page & legacy redirect (no per-person PDF/Share)
+    # ---------------------------------------------------------
+    def test_31_person_ledger_and_legacy_redirect(self):
+        save_money_owed([
+            {"id": 7001, "person": "Zed", "type": "they_owe_me", "amount": 500.0, "date": "2026-01-01", "reason": "Lunch", "note": "", "status": "Pending"},
+            {"id": 7002, "person": "zed", "type": "i_owe_them", "amount": 200.0, "date": "2026-01-02", "reason": "Cab", "note": "", "status": "Pending"},
+        ])
+        res = self.client.get("/money-owed/person/zed")
+        self.assertEqual(res.status_code, 200)
+        html = res.data.decode("utf-8")
+        self.assertIn("Zed", html)
+        self.assertNotIn("Download PDF", html)
+        self.assertNotIn("View Statement", html)
+        res = self.client.post("/money-owed/person/zed", data={"type": "they_owe_me", "amount": "100", "reason": "Tea"})
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(len([r for r in load_money_owed() if r["person"].lower() == "zed"]), 3)
+        legacy = self.client.get("/split-expense")
+        self.assertEqual(legacy.status_code, 301)
+        self.assertIn("panel=split", legacy.headers.get("Location", ""))
+        self.assertNotIn(b"Split Bill</a>", self.client.get("/money-owed").data)
+
+    # ---------------------------------------------------------
+    # TEST 32: Equal split exact rounding & custom exact validation
+    # ---------------------------------------------------------
+    def test_32_equal_split_rounding_and_custom_exactness(self):
+        from decimal import Decimal
+        for total_str, people, payer in [
+            ("100.00", ["You", "Ali", "Saad"], "You"),
+            ("1000.00", ["Ali", "Saad", "Hamza"], "You"),
+            ("100.01", ["You", "Ali", "Saad"], "You"),
+            ("10.00", ["You", "A", "B", "C", "D", "E", "F"], "You"),
+        ]:
+            plan = build_split_plan(Decimal(total_str), "equal", people, payer, {})
+            total_cents = int(Decimal(total_str) * 100)
+            sum_cents = sum(int(round(b["share"] * 100)) for b in plan["breakdown"])
+            self.assertEqual(sum_cents, total_cents, f"Rounding mismatch for {total_str} across {people}")
+
+        # 1 paisa short or over must be rejected
+        with self.assertRaises(ValueError):
+            build_split_plan(Decimal("100.00"), "custom", ["You", "Ali"], "You", {"You": "50.00", "Ali": "49.99"})
+        with self.assertRaises(ValueError):
+            build_split_plan(Decimal("100.00"), "custom", ["You", "Ali"], "You", {"You": "50.00", "Ali": "50.01"})
+
+    # ---------------------------------------------------------
+    # TEST 33: Duplicate protection (without timestamps)
+    # ---------------------------------------------------------
+    def test_33_duplicate_protection_no_timestamps(self):
+        save_money_owed([])
+        save_expenses([])
+
+        tok = new_form_token()
+        payload = {
+            "split_token": tok,
+            "title": "Water Bottle",
+            "total_amount": "600",
+            "payer": "You",
+            "split_mode": "people",
+            "split_type": "equal",
+            "custom_people": "You, Ali",
+            "date": "2026-10-20",
+            "sync_expense": "yes",
+        }
+        r1 = self.client.post("/money-owed/split", data=payload, follow_redirects=True)
+        self.assertEqual(r1.status_code, 200)
+        # Double submit with same token
+        r2 = self.client.post("/money-owed/split", data=payload, follow_redirects=True)
+        self.assertEqual(r2.status_code, 200)
+        self.assertIn(b"duplicate ignored", r2.data)
+        self.assertEqual(len(load_splits()), 1)
+        self.assertEqual(len(load_money_owed()), 1)
+        self.assertEqual(len(load_expenses()), 1)
+
+        # Identical payload submitted without split_token is also deduplicated
+        no_tok = {k: v for k, v in payload.items() if k != "split_token"}
+        r3 = self.client.post("/money-owed/split", data=no_tok, follow_redirects=True)
+        r4 = self.client.post("/money-owed/split", data=no_tok, follow_redirects=True)
+        self.assertIn(b"duplicate ignored", r4.data)
+        self.assertEqual(len(load_splits()), 2)  # tok vs deterministic no_tok = 2 distinct splits, r4 rejected
+        self.assertEqual(len(load_money_owed()), 2)
+
+        # Manual transaction duplicate protection via entry_token
+        m_tok = new_form_token()
+        self.client.post("/money-owed", data={"entry_token": m_tok, "person": "Bilal", "type": "they_owe_me", "amount": "250", "reason": "Snacks"})
+        m2 = self.client.post("/money-owed", data={"entry_token": m_tok, "person": "Bilal", "type": "they_owe_me", "amount": "250", "reason": "Snacks"}, follow_redirects=True)
+        self.assertIn(b"duplicate ignored", m2.data)
+        self.assertEqual(len([r for r in load_money_owed() if r["person"] == "Bilal"]), 1)
+
+    # ---------------------------------------------------------
+    # TEST 34: Partial & full settlement preserving history
+    # ---------------------------------------------------------
+    def test_34_partial_and_full_settlement_history(self):
+        save_money_owed([
+            {"id": 8101, "person": "Omar", "type": "they_owe_me", "amount": 1000.0, "date": "2026-10-10", "reason": "Hostel Fee", "note": "", "status": "Pending"}
+        ])
+
+        # Overpayment rejected
+        bad = self.client.post("/money-owed/settle/8101", data={"amount": "1500"}, follow_redirects=True)
+        self.assertIn(b"more than the remaining amount", bad.data)
+        self.assertEqual(load_money_owed()[0]["amount"], 1000.0)
+
+        # Partial payment Rs. 400
+        res = self.client.post("/money-owed/settle/8101", data={"amount": "400", "next": "/money-owed/person/Omar"}, follow_redirects=True)
+        self.assertEqual(res.status_code, 200)
+        rows = [r for r in load_money_owed() if r["person"] == "Omar"]
+        self.assertEqual(len(rows), 2)
+        pending = next(r for r in rows if r["status"] == "Pending")
+        settled = next(r for r in rows if r["status"] == "Settled")
+        self.assertEqual(pending["amount"], 600.0)
+        self.assertEqual(settled["amount"], 400.0)
+
+        # Full settlement of remaining Rs. 600 (blank amount)
+        self.client.post("/money-owed/settle/8101", data={"amount": "", "next": "/money-owed/person/Omar"})
+        rows = [r for r in load_money_owed() if r["person"] == "Omar"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r["status"] == "Settled" for r in rows))
+        self.assertEqual(sum(r["amount"] for r in rows), 1000.0)
+
+        # Reopen 8101
+        self.client.post("/money-owed/reopen/8101", data={"next": "/money-owed/person/Omar"})
+        reopened = next(r for r in load_money_owed() if r["id"] == 8101)
+        self.assertEqual(reopened["status"], "Pending")
+
+        # Settle all for Omar
+        self.client.post("/money-owed/person/Omar/settle-all", follow_redirects=True)
+        rows = [r for r in load_money_owed() if r["person"] == "Omar"]
+        self.assertTrue(all(r["status"] == "Settled" for r in rows))
+
+    # ---------------------------------------------------------
+    # TEST 35: Transaction edit & deletion workflows
+    # ---------------------------------------------------------
+    def test_35_transaction_edit_and_delete(self):
+        save_money_owed([
+            {"id": 8201, "person": "Kashif", "type": "they_owe_me", "amount": 500.0, "date": "2026-10-12", "reason": "Dinner", "note": "initial", "status": "Pending"}
+        ])
+        res = self.client.post("/money-owed/edit/8201", data={
+            "next": "/money-owed/person/Kashif",
+            "person": "Kashif",
+            "type": "i_owe_them",
+            "amount": "750",
+            "status": "Pending",
+            "date": "2026-10-13",
+            "reason": "Updated Dinner",
+            "note": "edited"
+        }, follow_redirects=False)
+        self.assertEqual(res.status_code, 302)
+        self.assertIn("/money-owed/person/Kashif", res.headers.get("Location", ""))
+        updated = load_money_owed()[0]
+        self.assertEqual(updated["type"], "i_owe_them")
+        self.assertEqual(updated["amount"], 750.0)
+        self.assertEqual(updated["reason"], "Updated Dinner")
+
+        # Delete last transaction from person detail page -> cleanly returns to /money-owed without "No transactions found" error
+        del_res = self.client.post("/money-owed/delete/8201", data={"next": "/money-owed/person/Kashif"}, follow_redirects=True)
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(len(load_money_owed()), 0)
+        self.assertNotIn(b"No transactions found for that person", del_res.data)
+
+    # ---------------------------------------------------------
+    # TEST 36: Monthly Reports PDF includes expenses, budget, and Money Owed summary
+    # ---------------------------------------------------------
+    def test_36_reports_pdf_includes_money_owed_and_expenses(self):
+        save_allowance(20000.0, "2026-09-01")
+        save_expenses([
+            {"id": 9101, "name": "Mess", "category": "Food", "amount": 5000.0, "date": "2026-09-05", "payment_method": "Cash"},
+            {"id": 9102, "name": "Internet", "category": "Utilities", "amount": 1500.0, "date": "2026-09-10", "payment_method": "Easypaisa"},
+        ])
+        save_money_owed([
+            {"id": 9201, "person": "Farhan", "type": "they_owe_me", "amount": 800.0, "date": "2026-09-06", "reason": "Split: Dinner", "note": "", "status": "Pending"},
+            {"id": 9202, "person": "Ali", "type": "i_owe_them", "amount": 300.0, "date": "2026-09-07", "reason": "Cab", "note": "", "status": "Pending"},
+        ])
+        res = self.client.get("/reports/download-pdf?month=2026-09")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.mimetype, "application/pdf")
+        self.assertIn("attachment; filename=Hostelite_Report_2026-09.pdf", res.headers.get("Content-Disposition", ""))
+        self.assertTrue(res.data.startswith(b"%PDF-1.4"))
+        self.assertIn(b"%%EOF", res.data)
+        self.assertIn(b"Rs. 6,500", res.data)
+        self.assertIn(b"Rs. 800", res.data)
+        self.assertIn(b"Rs. 300", res.data)
+
+    # ---------------------------------------------------------
+    # TEST 37: Dashboard & Navigation unified Money Owed checks
+    # ---------------------------------------------------------
+    def test_37_dashboard_and_navigation_unified(self):
+        save_money_owed([
+            {"id": 9501, "person": "Zain", "type": "they_owe_me", "amount": 900.0, "date": "2026-10-14", "reason": "Split: Mess", "note": "", "status": "Pending"}
+        ])
+        dash = self.client.get("/")
+        self.assertEqual(dash.status_code, 200)
+        html = dash.data.decode("utf-8")
+        self.assertNotIn("/split-expense", html)
+        self.assertNotIn("Split Bill", html)
+        self.assertIn('href="/money-owed"', html)
+        self.assertIn("Zain", html)
+        self.assertIn("Rs. 900", html)
+
+    # ---------------------------------------------------------
+    # TEST 38: Reports Month + Year selector & strictly month-scoped figures
+    # ---------------------------------------------------------
+    def test_38_reports_month_year_selector_and_isolation(self):
+        save_expenses([
+            {"id": 9601, "name": "Oct Mess", "category": "Food", "amount": 1100.0, "date": "2026-10-05", "payment_method": "Cash"},
+            {"id": 9602, "name": "Nov Books", "category": "Books", "amount": 5000.0, "date": "2026-11-10", "payment_method": "Easypaisa"},
+        ])
+        save_money_owed([
+            {"id": 9611, "person": "Ali", "type": "they_owe_me", "amount": 400.0, "date": "2026-10-12", "reason": "Dinner", "note": "", "status": "Pending"},
+            {"id": 9612, "person": "Saad", "type": "they_owe_me", "amount": 2500.0, "date": "2026-11-12", "reason": "Rent", "note": "", "status": "Pending"},
+        ])
+
+        # Select October 2026 via separate month & year query params (November's 5,000 & 2,500 must NOT leak)
+        res = self.client.get("/reports?month=10&year=2026")
+        self.assertEqual(res.status_code, 200)
+        html = res.data.decode("utf-8")
+        self.assertIn('name="month"', html)
+        self.assertIn('name="year"', html)
+        self.assertIn("Total Expenses (October 2026)", html)
+        self.assertIn("Rs. 1,100", html)
+        self.assertIn("Rs. 35.48", html)  # 1100 / 31 days in October
+        self.assertNotIn("Rs. 5,000", html)
+        self.assertNotIn("Rs. 2,500", html)
+        self.assertIn("Oct 05", html)
+        self.assertNotIn("Nov 10", html)
+        self.assertNotIn("WhatsApp Report Preview", html)
+
+        # Quiet month with zero records renders cleanly without snapping back to current month
+        empty_res = self.client.get("/reports?month=5&year=2025")
+        self.assertEqual(empty_res.status_code, 200)
+        empty_html = empty_res.data.decode("utf-8")
+        self.assertIn("Total Expenses (May 2025)", empty_html)
+        self.assertIn("No expenses found for May 2025", empty_html)
+
+        # PDF endpoint also accepts separate month & year params
+        pdf_res = self.client.get("/reports/download-pdf?month=10&year=2026")
+        self.assertEqual(pdf_res.status_code, 200)
+        self.assertEqual(pdf_res.mimetype, "application/pdf")
+        self.assertIn("Hostelite_Report_2026-10.pdf", pdf_res.headers.get("Content-Disposition", ""))
+        self.assertIn(b"Rs. 1,100", pdf_res.data)
+        self.assertNotIn(b"Rs. 5,000", pdf_res.data)
 
 
 if __name__ == "__main__":

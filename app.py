@@ -2,15 +2,19 @@ from flask import Flask, render_template, request, redirect, url_for, flash, Res
 import json
 import os
 import time
+import threading
+import hashlib
+import uuid
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 import calendar
 import urllib.parse
 import re
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
 from authlib.integrations.flask_client import OAuth
-from pdf_generator import generate_monthly_report_pdf, generate_split_bill_pdf, generate_expense_pdf
+from sqlalchemy.exc import IntegrityError
+from pdf_generator import generate_monthly_report_pdf
 from models import db, User, Allowance, Room, Split, Expense, MoneyOwed
 
 
@@ -470,55 +474,6 @@ def load_splits(user_id=None):
         return []
     records = Split.query.filter_by(user_id=u_id).order_by(Split.date.desc(), Split.id.desc()).all()
     return [s.to_dict() for s in records]
-
-def save_splits(records, user_id=None):
-    """Save bill splitting history to database."""
-    u_id = get_active_user_id(user_id)
-    if not is_db_active() or not u_id:
-        return
-    try:
-        existing = {s.id: s for s in Split.query.filter_by(user_id=u_id).all()}
-        incoming_ids = set()
-        for item in records:
-            s_id = int(item.get("id"))
-            incoming_ids.add(s_id)
-            s_date = parse_date(item.get("date")) or date.today()
-            global_split = db.session.get(Split, s_id)
-            if global_split and global_split.user_id != u_id:
-                raise ValueError(f"Cross-user ID collision: Split ID {s_id} belongs to user {global_split.user_id}, cannot assign to user {u_id}")
-            if s_id in existing:
-                split_obj = existing[s_id]
-                split_obj.title = item.get("title", split_obj.title)
-                split_obj.total_amount = Decimal(str(item.get("total_amount", 0.0)))
-                split_obj.payer = item.get("payer", split_obj.payer)
-                split_obj.date = s_date
-                split_obj.split_mode = item.get("split_mode", "room")
-                split_obj.split_type = item.get("split_type", "equal")
-                split_obj.participants = item.get("participants", [])
-                split_obj.breakdown = item.get("breakdown", [])
-                split_obj.who_owes_whom = item.get("who_owes_whom", [])
-            else:
-                new_split = Split(
-                    id=s_id,
-                    user_id=u_id,
-                    title=item.get("title", "Split Bill"),
-                    total_amount=Decimal(str(item.get("total_amount", 0.0))),
-                    payer=item.get("payer", "You"),
-                    date=s_date,
-                    split_mode=item.get("split_mode", "room"),
-                    split_type=item.get("split_type", "equal"),
-                    participants=item.get("participants", []),
-                    breakdown=item.get("breakdown", []),
-                    who_owes_whom=item.get("who_owes_whom", [])
-                )
-                db.session.add(new_split)
-        for s_id, record in existing.items():
-            if s_id not in incoming_ids:
-                db.session.delete(record)
-        db.session.commit()
-    except Exception:
-        db.session.rollback()
-        raise
 
 def load_rooms(user_id=None):
     """Load rooms and roommate rosters from database."""
@@ -991,8 +946,8 @@ def home():
 
                 contextual_warnings.append({
                     "type": "info",
-                    "title": "Outstanding Money to Collect",
-                    "message": f"You have {format_rupees(others_owe_you)} outstanding from {debtor_count} {'person' if debtor_count == 1 else 'people'} ({debtors_summary}). Consider following up on these payments.",
+                    "title": "Money to Get Back",
+                    "message": f"Friends owe you {format_rupees(others_owe_you)} across {debtor_count} {'person' if debtor_count == 1 else 'people'} ({debtors_summary}). You may want to remind them.",
                     "action_url": "/money-owed",
                     "action_text": "View Money Owed"
                 })
@@ -1367,691 +1322,1007 @@ def calculate_money_owed_stats(records):
     }
 
 
-@app.route("/money-owed", methods=["GET", "POST"])
-@login_required
-def money_owed():
+# =============================================================
+# MONEY OWED - ONE UNIFIED LEDGER
+# Personal debts, shared expenses (formerly "Split Bill"),
+# and settlements.
+# =============================================================
+CENT = Decimal("0.01")
+MAX_MONEY = Decimal("9999999999.99")      # fits Numeric(12, 2)
+YOU_ALIASES = ("you", "me", "myself")
+DEBT_TYPES = ("they_owe_me", "i_owe_them")
+MAX_NAME_LEN = 100                        # String(100) columns
+MAX_TITLE_LEN = 200
+MAX_REASON_LEN = 200                      # String(255) with room for "Split: " prefix
+MAX_NOTE_LEN = 1000
+MAX_PARTICIPANTS = 30
+MONEY_OWED_PANELS = ("transaction", "split", "rooms")
+
+_record_id_lock = threading.Lock()
+_last_record_id = 0
+
+
+def unique_time_id():
+    """Millisecond-based record id that is strictly increasing within this process."""
+    global _last_record_id
+    with _record_id_lock:
+        _last_record_id = max(int(time.time() * 1000), _last_record_id + 1)
+        return _last_record_id
+
+
+def new_form_token():
+    """Random one-time token embedded in forms to make submissions idempotent."""
+    return uuid.uuid4().hex
+
+
+def clean_form_token(raw):
+    raw = (raw or "").strip()
+    return raw if re.fullmatch(r"[A-Za-z0-9_-]{16,64}", raw) else None
+
+
+def derive_record_id(user_id, token, label=""):
+    """
+    Deterministic BigInteger primary key derived from (user, form token, label).
+    Re-submitting the same form produces the same id, so the database primary
+    key itself rejects the duplicate - no timestamps or time windows involved.
+    """
+    digest = hashlib.sha256(f"{user_id}:{token}:{label}".encode("utf-8")).digest()
+    value = int.from_bytes(digest[:8], "big") & ((1 << 62) - 1)
+    return value | (1 << 55)   # keep well above millisecond-timestamp ids
+
+
+app.jinja_env.globals["new_form_token"] = new_form_token
+
+
+# ---------------------------------------------------------------
+# Validation / money arithmetic helpers
+# ---------------------------------------------------------------
+def parse_money(raw, label="Amount", allow_zero=False):
+    """Parse user money input into a 2-decimal Decimal. Rejects NaN/inf/negative/zero/huge."""
+    text = str(raw if raw is not None else "").strip().replace(",", "")
+    if not text:
+        raise ValueError(f"{label} is required.")
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        raise ValueError(f"{label} must be a valid number.")
+    if not value.is_finite():
+        raise ValueError(f"{label} must be a valid number.")
+    if value.copy_abs() > MAX_MONEY:
+        raise ValueError(f"{label} is too large.")
+    value = value.quantize(CENT, rounding=ROUND_HALF_UP)
+    if value < 0:
+        raise ValueError(f"{label} cannot be negative.")
+    if value == 0 and not allow_zero:
+        raise ValueError(f"{label} must be greater than zero.")
+    return value
+
+
+def to_cents(value):
+    return int((Decimal(value) * 100).to_integral_value())
+
+
+def cents_to_float(cents):
+    return float((Decimal(cents) / 100).quantize(CENT))
+
+
+def parse_entry_date(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return date.today().isoformat()
+    try:
+        return datetime.strptime(raw, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        raise ValueError("Please enter a valid date.")
+
+
+def is_you(name):
+    return str(name or "").strip().lower() in YOU_ALIASES
+
+
+def append_note(note, line):
+    note = (note or "").strip()
+    return f"{note} | {line}" if note else line
+
+
+def validate_debt_form(form, records, rooms, person=None):
+    """
+    Validate a Money Owed transaction form. Returns a clean dict or raises ValueError.
+    `person` overrides the form's person field (used on a person's own ledger page).
+    """
+    person_raw = " ".join((person if person is not None else form.get("person", "")).split())
+    if not person_raw:
+        raise ValueError("Please enter a person name.")
+    if len(person_raw) > MAX_NAME_LEN:
+        raise ValueError(f"Person name must be at most {MAX_NAME_LEN} characters.")
+    if is_you(person_raw):
+        raise ValueError("A transaction must be with another person, not 'You'.")
+    item_type = form.get("type", "").strip()
+    if item_type not in DEBT_TYPES:
+        raise ValueError("Please choose who owes whom.")
+    amount = parse_money(form.get("amount"), "Amount")
+    reason = " ".join(form.get("reason", "").split())
+    if len(reason) > MAX_REASON_LEN:
+        raise ValueError(f"Reason must be at most {MAX_REASON_LEN} characters.")
+    note = form.get("note", "").strip()
+    if len(note) > MAX_NOTE_LEN:
+        raise ValueError(f"Note must be at most {MAX_NOTE_LEN} characters.")
+    return {
+        "person": normalize_person_name(person_raw, records, rooms),
+        "type": item_type,
+        "amount": amount,
+        "date": parse_entry_date(form.get("date")),
+        "reason": reason or "General",
+        "note": note,
+    }
+
+
+def build_split_plan(total, split_type, participants, payer, raw_shares):
+    """
+    Pure split calculation in integer cents so the shares ALWAYS add up to the total.
+      equal : total // n each; the leftover cents go one-by-one to the payer first,
+              then to the remaining participants in listed order.
+      custom: every share must be a valid amount >= 0 and the shares must add up
+              to the total exactly (no tolerance).
+    Returns {"breakdown": [...], "who_owes_whom": [...]} or raises ValueError.
+    """
+    total_cents = to_cents(total)
+    count = len(participants)
+    if count == 0:
+        raise ValueError("Please select or enter at least one participant sharing this bill.")
+
+    if split_type == "equal":
+        base, extra = divmod(total_cents, count)
+        shares = [base] * count
+        order = sorted(range(count), key=lambda i: 0 if participants[i].lower() == payer.lower() else 1)
+        for i in order[:extra]:
+            shares[i] += 1
+    elif split_type == "custom":
+        shares = []
+        for name in participants:
+            raw = (raw_shares.get(name) or "").strip()
+            if raw == "":
+                raise ValueError(f"Please enter a share for {name} (use 0 if they owe nothing).")
+            shares.append(to_cents(parse_money(raw, f"Share for {name}", allow_zero=True)))
+        diff = total_cents - sum(shares)
+        if diff != 0:
+            if diff > 0:
+                detail = f"{format_rupees(cents_to_float(diff))} left over"
+            else:
+                detail = f"shares are over the total by {format_rupees(cents_to_float(-diff))}"
+            raise ValueError(
+                f"Individual shares ({format_rupees(cents_to_float(sum(shares)))}) don't match "
+                f"the total bill ({format_rupees(cents_to_float(total_cents))}) - {detail}."
+            )
+    else:
+        raise ValueError("Unknown split type.")
+
+    assert sum(shares) == total_cents
+    breakdown = []
+    who_owes_whom = []
+    for name, cents in zip(participants, shares):
+        is_payer = name.lower() == payer.lower()
+        share = cents_to_float(cents)
+        breakdown.append({"name": name, "share": share, "is_payer": is_payer})
+        if not is_payer and cents > 0:
+            who_owes_whom.append(f"{name} owes {payer} {format_rupees(share)}")
+    return {"breakdown": breakdown, "who_owes_whom": who_owes_whom}
+
+
+# ---------------------------------------------------------------
+# Targeted database helpers (single-row operations in one transaction;
+# no whole-table rewrite, so a stale page can never wipe other records)
+# ---------------------------------------------------------------
+def _db_user():
+    u_id = get_active_user_id()
+    if not is_db_active() or not u_id:
+        raise RuntimeError("No active database session or user.")
+    return u_id
+
+
+def _debt_from_item(item, u_id):
+    return MoneyOwed(
+        id=int(item["id"]),
+        user_id=u_id,
+        person=item["person"],
+        type=item["type"],
+        amount=Decimal(str(item["amount"])),
+        date=parse_date(item.get("date")) or date.today(),
+        reason=item.get("reason", "") or "",
+        note=item.get("note", "") or "",
+        status=item.get("status", "Pending") or "Pending",
+        split_id=int(item["split_id"]) if item.get("split_id") else None,
+    )
+
+
+def insert_money_owed_once(item):
+    """Insert one ledger transaction. Returns False if its id already exists (duplicate submit)."""
+    u_id = _db_user()
+    try:
+        if db.session.get(MoneyOwed, int(item["id"])) is not None:
+            return False
+        db.session.add(_debt_from_item(item, u_id))
+        db.session.commit()
+        return True
+    except IntegrityError:
+        db.session.rollback()
+        if db.session.get(MoneyOwed, int(item["id"])) is not None:
+            return False
+        raise
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+def update_money_owed_row(item_id, fields):
+    """Update the given columns of one of the user's transactions. Returns False if not found."""
+    u_id = _db_user()
+    try:
+        row = MoneyOwed.query.filter_by(id=item_id, user_id=u_id).first()
+        if row is None:
+            return False
+        for key, value in fields.items():
+            if key == "amount":
+                value = Decimal(str(value))
+            elif key == "date":
+                value = parse_date(value) or row.date
+            setattr(row, key, value)
+        db.session.commit()
+        return True
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+def delete_money_owed_row(item_id):
+    u_id = _db_user()
+    try:
+        row = MoneyOwed.query.filter_by(id=item_id, user_id=u_id).first()
+        if row is None:
+            return None
+        person_key = (row.person or "").strip().lower()
+        db.session.delete(row)
+        db.session.commit()
+        return person_key
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+def settle_money_owed_row(item_id, amount=None, token=None, settled_on=None):
+    """
+    Settle a pending transaction without losing any history.
+      * full settlement  -> the row is marked Settled (amount unchanged).
+      * partial payment  -> the row is SPLIT in two: a Settled row holding the paid
+        part and the original row keeping the still-pending remainder. Both keep the
+        person, direction, date, reason and shared-expense link, so the total never
+        changes and every payment stays visible in the ledger.
+    Returns (outcome, detail): outcome is one of not_found | already_settled |
+    too_much | settled | partial | duplicate.
+    """
+    u_id = _db_user()
+    settled_on = settled_on or date.today().isoformat()
+    try:
+        row = MoneyOwed.query.filter_by(id=item_id, user_id=u_id).first()
+        if row is None:
+            return "not_found", None
+        if row.status == "Settled":
+            return "already_settled", None
+        remaining = Decimal(str(row.amount)).quantize(CENT)
+        if amount is not None and amount > remaining:
+            return "too_much", remaining
+        if amount is None or amount == remaining:
+            row.status = "Settled"
+            row.note = append_note(row.note, f"Marked as paid in full on {settled_on}.")
+            db.session.commit()
+            return "settled", remaining
+        part_id = derive_record_id(u_id, token, f"settle:{item_id}") if token else unique_time_id()
+        if db.session.get(MoneyOwed, part_id) is not None:
+            return "duplicate", None
+        left = remaining - amount
+        part_note = append_note(row.note, f"Paid some on {settled_on}: {format_rupees(amount)} of {format_rupees(remaining)}.")
+        db.session.add(MoneyOwed(
+            id=part_id, user_id=u_id, person=row.person, type=row.type, amount=amount,
+            date=row.date, reason=row.reason, note=part_note, status="Settled", split_id=row.split_id,
+        ))
+        row.amount = left
+        row.note = append_note(row.note, f"Paid {format_rupees(amount)} on {settled_on}; {format_rupees(left)} left.")
+        db.session.commit()
+        return "partial", left
+    except IntegrityError:
+        db.session.rollback()
+        return "duplicate", None
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+def reopen_money_owed_row(item_id, reopened_on=None):
+    u_id = _db_user()
+    reopened_on = reopened_on or date.today().isoformat()
+    try:
+        row = MoneyOwed.query.filter_by(id=item_id, user_id=u_id).first()
+        if row is None:
+            return "not_found"
+        if row.status != "Settled":
+            return "already_pending"
+        row.status = "Pending"
+        row.note = append_note(row.note, f"Marked as unpaid on {reopened_on}.")
+        db.session.commit()
+        return "reopened"
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+def settle_all_for_person(person_key, settled_on=None):
+    """Mark every pending transaction of one person as Settled. Returns the number settled."""
+    u_id = _db_user()
+    settled_on = settled_on or date.today().isoformat()
+    try:
+        rows = MoneyOwed.query.filter_by(user_id=u_id, status="Pending").all()
+        count = 0
+        for row in rows:
+            if row.person.strip().lower() == person_key:
+                row.status = "Settled"
+                row.note = append_note(row.note, f"Marked as paid in full on {settled_on}.")
+                count += 1
+        db.session.commit()
+        return count
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+def create_shared_expense_records(split_item, debt_items, expense_item=None):
+    """
+    Atomically store a shared expense: the Split header first (the foreign key
+    target), then its generated debts and optional personal-share expense.
+    Returns False when this exact submission (same derived ids) was already stored.
+    """
+    u_id = _db_user()
+    split_id = int(split_item["id"])
+    try:
+        if db.session.get(Split, split_id) is not None:
+            return False
+        db.session.add(Split(
+            id=split_id, user_id=u_id, title=split_item["title"],
+            total_amount=Decimal(str(split_item["total_amount"])),
+            payer=split_item["payer"], date=parse_date(split_item["date"]) or date.today(),
+            split_mode=split_item["split_mode"], split_type=split_item["split_type"],
+            participants=split_item["participants"], breakdown=split_item["breakdown"],
+            who_owes_whom=split_item["who_owes_whom"],
+        ))
+        db.session.flush()
+        for item in debt_items:
+            db.session.add(_debt_from_item(item, u_id))
+        if expense_item:
+            db.session.add(Expense(
+                id=int(expense_item["id"]), user_id=u_id, name=expense_item["name"],
+                category=expense_item["category"], amount=Decimal(str(expense_item["amount"])),
+                date=parse_date(expense_item["date"]) or date.today(), note=expense_item["note"],
+                payment_method=expense_item["payment_method"], split_id=split_id,
+            ))
+        db.session.commit()
+        return True
+    except IntegrityError:
+        db.session.rollback()
+        if db.session.get(Split, split_id) is not None:
+            return False
+        raise
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+def delete_shared_expense_records(split_id):
+    """
+    Delete a shared expense. Pending debts and the generated personal-share expense
+    are removed; debts that already have a settlement are KEPT as history, detached
+    from the deleted shared expense. Returns (removed_debts, kept_debts) or None.
+    """
+    u_id = _db_user()
+    try:
+        split = Split.query.filter_by(id=split_id, user_id=u_id).first()
+        if split is None:
+            return None
+        removed = kept = 0
+        for debt in MoneyOwed.query.filter_by(user_id=u_id, split_id=split_id).all():
+            if debt.status == "Settled":
+                debt.split_id = None
+                debt.note = append_note(debt.note, f"From deleted shared expense '{split.title}'.")
+                kept += 1
+            else:
+                db.session.delete(debt)
+                removed += 1
+        for exp in Expense.query.filter_by(user_id=u_id, split_id=split_id).all():
+            db.session.delete(exp)
+        db.session.flush()
+        db.session.expire(split)
+        db.session.delete(split)
+        db.session.commit()
+        return removed, kept
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+# ---------------------------------------------------------------
+# Page helpers
+# ---------------------------------------------------------------
+def _safe_next(default):
+    """Return a same-site return URL from `next` (must start with /money-owed), else `default`."""
+    nxt = (request.form.get("next") or request.args.get("next") or "").strip()
+    if nxt.startswith("/money-owed") and "//" not in nxt and "\\" not in nxt and "\n" not in nxt and "\r" not in nxt:
+        return nxt
+    return default
+
+
+def _known_people(records, rooms):
+    people = {}
+    for rm in rooms:
+        for m in rm.get("members", []):
+            if m.strip() and not is_you(m):
+                people.setdefault(m.strip().lower(), m.strip())
+    for r in records:
+        p = r.get("person", "").strip()
+        if p and not is_you(p):
+            people.setdefault(p.lower(), p)
+    return sorted(people.values(), key=str.lower)
+
+
+def _money_owed_page_context(**extra):
     records = load_money_owed()
     rooms = load_rooms()
-
-    if request.method == "POST":
-        raw_person = request.form.get("person", "").strip()
-        item_type = request.form.get("type", "they_owe_me").strip()
-        amount_raw = request.form.get("amount", "").strip()
-        date_val = request.form.get("date", "").strip() or date.today().isoformat()
-        reason = request.form.get("reason", "").strip()
-        note = request.form.get("note", "").strip()
-
-        try:
-            amount = round(float(amount_raw), 2)
-            if amount <= 0:
-                raise ValueError
-        except ValueError:
-            stats = calculate_money_owed_stats(records)
-            return render_template(
-                "money_owed.html",
-                records=list(reversed(records)),
-                error="Please enter a valid positive amount.",
-                today=date.today().isoformat(),
-                active_page="money_owed",
-                **stats
-            )
-
-        if not raw_person:
-            stats = calculate_money_owed_stats(records)
-            return render_template(
-                "money_owed.html",
-                records=list(reversed(records)),
-                error="Please enter a person name.",
-                today=date.today().isoformat(),
-                active_page="money_owed",
-                **stats
-            )
-
-        person = normalize_person_name(raw_person, records, rooms)
-
-        # Check for immediate duplicate submissions
-        now_ts = int(time.time() * 1000)
-        is_duplicate = False
-        for r in records[-5:]:
-            if (r.get("person", "").lower() == person.lower() and
-                r.get("type") == item_type and
-                float(r.get("amount", 0)) == amount and
-                r.get("date") == date_val and
-                r.get("reason") == (reason or "General")):
-                # Check if submitted within last 5 seconds
-                if now_ts - r.get("id", 0) < 5000:
-                    is_duplicate = True
-                    break
-
-        if is_duplicate:
-            flash(f"Duplicate entry detected for {person} ({format_rupees(amount)}). Skipped.", "warning")
-            return redirect(url_for("money_owed"))
-
-        new_entry = {
-            "id": now_ts,
-            "person": person,
-            "type": item_type if item_type in ["they_owe_me", "i_owe_them"] else "they_owe_me",
-            "amount": amount,
-            "date": date_val,
-            "reason": reason or "General",
-            "note": note,
-            "status": "Pending"
-        }
-
-        records.append(new_entry)
-        save_money_owed(records)
-        flash(f"Transaction recorded: {person} ({format_rupees(amount)}).", "success")
-        return redirect(url_for("money_owed"))
-
+    splits = load_splits()
     stats = calculate_money_owed_stats(records)
 
     q = request.args.get("q", "").strip().lower()
     status_filter = request.args.get("status", "All").strip()
     person_filter = request.args.get("person", "").strip().lower()
 
-    filtered_records = []
-    for r in reversed(records):
-        match = True
-        if q:
-            p_match = q in r.get("person", "").lower()
-            r_match = q in r.get("reason", "").lower()
-            n_match = q in r.get("note", "").lower()
-            if not (p_match or r_match or n_match):
-                match = False
-        if match and status_filter and status_filter != "All":
-            if r.get("status") != status_filter:
-                match = False
-        if match and person_filter:
-            if r.get("person", "").strip().lower() != person_filter:
-                match = False
-        if match:
-            filtered_records.append(r)
+    filtered = []
+    for r in records:
+        if q and not (q in r.get("person", "").lower() or q in r.get("reason", "").lower() or q in r.get("note", "").lower()):
+            continue
+        if status_filter in ("Pending", "Settled") and r.get("status") != status_filter:
+            continue
+        if person_filter and r.get("person", "").strip().lower() != person_filter:
+            continue
+        filtered.append(r)
 
-    return render_template(
-        "money_owed.html",
-        records=filtered_records,
-        total_records_count=len(records),
-        q=request.args.get("q", ""),
-        status_filter=status_filter,
-        person_filter=request.args.get("person", ""),
-        today=date.today().isoformat(),
-        active_page="money_owed",
-        **stats
-    )
+    shared_expenses = []
+    for s in splits:
+        linked = [r for r in records if r.get("split_id") == s["id"]]
+        shared_expenses.append({
+            **s,
+            "debt_count": len(linked),
+            "pending_count": sum(1 for r in linked if r.get("status") == "Pending"),
+            "settled_count": sum(1 for r in linked if r.get("status") == "Settled"),
+        })
+
+    panel = request.args.get("panel", "transaction")
+    ctx = {
+        "records": filtered,
+        "total_records_count": len(records),
+        "q": request.args.get("q", ""),
+        "status_filter": status_filter,
+        "person_filter": request.args.get("person", ""),
+        "today": date.today().isoformat(),
+        "rooms": rooms,
+        "known_people": _known_people(records, rooms),
+        "shared_expenses": shared_expenses,
+        "split_map": {s["id"]: s for s in splits},
+        "entry_token": new_form_token(),
+        "split_token": new_form_token(),
+        "panel": panel if panel in MONEY_OWED_PANELS else "transaction",
+        "active_page": "money_owed",
+    }
+    ctx.update(stats)
+    ctx.update(extra)
+    return ctx
+
+
+def _person_records(person_name, records=None):
+    """Return (display_name, records, stats) for one person (case-insensitive match)."""
+    if records is None:
+        records = load_money_owed()
+    key = (person_name or "").strip().lower()
+    mine = [r for r in records if r.get("person", "").strip().lower() == key]
+    mine.sort(key=lambda r: (r.get("date", ""), r.get("id", 0)), reverse=True)
+    they_owe = sum(float(r.get("amount", 0)) for r in mine if r.get("type") == "they_owe_me" and r.get("status") == "Pending")
+    you_owe = sum(float(r.get("amount", 0)) for r in mine if r.get("type") == "i_owe_them" and r.get("status") == "Pending")
+    settled_total = sum(float(r.get("amount", 0)) for r in mine if r.get("status") == "Settled")
+    display = mine[0].get("person", person_name).strip().title() if mine else (person_name or "").strip().title()
+    stats = {
+        "they_owe": round(they_owe, 2),
+        "you_owe": round(you_owe, 2),
+        "net": round(they_owe - you_owe, 2),
+        "settled_total": round(settled_total, 2),
+        "pending_count": sum(1 for r in mine if r.get("status") == "Pending"),
+        "settled_count": sum(1 for r in mine if r.get("status") == "Settled"),
+        "total_count": len(mine),
+    }
+    return display, mine, stats
+
+
+def _create_manual_transaction(form, records, rooms, redirect_to, person=None):
+    """Shared by the main add form and a person's ledger page. Returns a response."""
+    u_id = get_active_user_id()
+    token = clean_form_token(form.get("entry_token"))
+    try:
+        clean = validate_debt_form(form, records, rooms, person=person)
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(redirect_to)
+    entry_id = derive_record_id(u_id, token, "entry") if token else unique_time_id()
+    clean["id"] = entry_id
+    clean["status"] = "Pending"
+    if insert_money_owed_once(clean):
+        flash(f"Saved: {clean['person']} ({format_rupees(clean['amount'])}).", "success")
+    else:
+        flash(f"Already saved for {clean['person']} - duplicate ignored.", "warning")
+    return redirect(redirect_to)
+
+
+# ---------------------------------------------------------------
+# Money Owed routes
+# ---------------------------------------------------------------
+@app.route("/money-owed", methods=["GET", "POST"])
+@login_required
+def money_owed():
+    if request.method == "POST":
+        return _create_manual_transaction(request.form, load_money_owed(), load_rooms(), url_for("money_owed"))
+    return render_template("money_owed.html", **_money_owed_page_context())
+
+
+@app.route("/money-owed/split", methods=["GET", "POST"])
+@login_required
+def create_split():
+    """Record a shared expense: calculate shares and generate Money Owed transactions."""
+    if request.method == "GET":
+        return redirect(url_for("money_owed", panel="split"))
+
+    u_id = get_active_user_id()
+    rooms = load_rooms()
+    records = load_money_owed()
+    form = request.form
+
+    submitted_token = clean_form_token(form.get("split_token"))
+    token = submitted_token or new_form_token()
+    title = " ".join(form.get("title", "").split()) or "Group Expense"
+    split_mode = form.get("split_mode", "room").strip()
+    split_type = form.get("split_type", "equal").strip()
+    sync_expense = form.get("sync_expense") == "yes"
+    form_data = {
+        "title": title,
+        "total_amount": form.get("total_amount", "").strip(),
+        "payer": form.get("payer", "You").strip() or "You",
+        "split_mode": split_mode if split_mode in ("room", "people") else "room",
+        "split_type": split_type,
+        "date": form.get("date", "").strip() or date.today().isoformat(),
+        "room_id": form.get("room_id", "").strip(),
+        "room_participants": form.getlist("room_participants"),
+        "custom_people": form.get("custom_people", "").strip(),
+        "shares": {},
+        "sync_expense": sync_expense,
+        "expense_category": form.get("expense_category", "").strip() or "Food / Mess",
+        "payment_method": form.get("payment_method", "Cash").strip() or "Cash",
+    }
+
+    def fail(message):
+        return render_template(
+            "money_owed.html",
+            **_money_owed_page_context(split_error=message, split_form=form_data, split_token=token, panel="split"),
+        )
+
+    try:
+        if len(title) > MAX_TITLE_LEN:
+            raise ValueError(f"Expense title must be at most {MAX_TITLE_LEN} characters.")
+        total = parse_money(form.get("total_amount"), "Total bill amount")
+        entry_date = parse_entry_date(form.get("date"))
+
+        raw_names = form.getlist("room_participants") if form_data["split_mode"] == "room" \
+            else [p for p in form.get("custom_people", "").split(",")]
+        participants = []
+        for raw in raw_names:
+            clean = " ".join(raw.split())
+            if not clean:
+                continue
+            if len(clean) > MAX_NAME_LEN:
+                raise ValueError(f"Names must be at most {MAX_NAME_LEN} characters.")
+            name = "You" if is_you(clean) else normalize_person_name(clean, records, rooms)
+            if name.lower() not in [p.lower() for p in participants]:
+                participants.append(name)
+        if len(participants) > MAX_PARTICIPANTS:
+            raise ValueError(f"A shared expense can have at most {MAX_PARTICIPANTS} participants.")
+
+        payer_raw = " ".join(form_data["payer"].split())
+        if len(payer_raw) > MAX_NAME_LEN:
+            raise ValueError(f"Names must be at most {MAX_NAME_LEN} characters.")
+        payer = "You" if is_you(payer_raw) else normalize_person_name(payer_raw, records, rooms)
+
+        share_by_lower = {
+            k[6:].strip().lower(): v
+            for k, v in form.items()
+            if k.startswith("share_")
+        }
+        raw_shares = {
+            p: (form.get(f"share_{p}") if form.get(f"share_{p}", "") != "" else share_by_lower.get(p.lower(), ""))
+            for p in participants
+        }
+        form_data["shares"] = raw_shares
+        plan = build_split_plan(total, split_type, participants, payer, raw_shares)
+        if not submitted_token:
+            # Deterministic fallback token when caller omits split_token (idempotent without timestamps)
+            payload_sig = json.dumps({
+                "title": title,
+                "total": str(total),
+                "date": entry_date,
+                "mode": form_data["split_mode"],
+                "type": split_type,
+                "payer": payer.lower(),
+                "shares": [(b["name"].lower(), b["share"]) for b in plan["breakdown"]],
+            }, sort_keys=True)
+            token = hashlib.sha256(payload_sig.encode("utf-8")).hexdigest()[:32]
+    except ValueError as exc:
+        return fail(str(exc))
+
+    breakdown = plan["breakdown"]
+    split_id = derive_record_id(u_id, token, "split")
+    note_total = format_rupees(total)
+
+    debt_items = []
+    if payer == "You":
+        for item in breakdown:
+            if item["name"] != "You" and item["share"] > 0:
+                debt_items.append({
+                    "id": derive_record_id(u_id, token, f"debt:{item['name'].lower()}"),
+                    "split_id": split_id, "person": item["name"], "type": "they_owe_me",
+                    "amount": item["share"], "date": entry_date, "reason": f"Split: {title}"[:MAX_REASON_LEN + 7],
+                    "note": f"Share of {note_total} bill paid by You", "status": "Pending",
+                })
+    else:
+        mine = next((i for i in breakdown if i["name"] == "You"), None)
+        if mine and mine["share"] > 0:
+            debt_items.append({
+                "id": derive_record_id(u_id, token, f"debt:{payer.lower()}"),
+                "split_id": split_id, "person": payer, "type": "i_owe_them",
+                "amount": mine["share"], "date": entry_date, "reason": f"Split: {title}"[:MAX_REASON_LEN + 7],
+                "note": f"Your share of {note_total} bill paid by {payer}", "status": "Pending",
+            })
+    if not debt_items:
+        return fail("Nothing to record: this split creates no debt for you. Pick yourself as payer or as a participant "
+                    "with a share, and include at least one other person with a share above zero.")
+
+    expense_item = None
+    my_item = next((i for i in breakdown if i["name"] == "You"), None)
+    if sync_expense and my_item and my_item["share"] > 0:
+        expense_item = {
+            "id": derive_record_id(u_id, token, "expense"),
+            "name": f"{title} (My share)", "category": form_data["expense_category"][:100],
+            "amount": my_item["share"], "date": entry_date,
+            "note": f"Personal share of {note_total} {title} split",
+            "payment_method": form_data["payment_method"][:50],
+        }
+
+    split_item = {
+        "id": split_id, "title": title, "total_amount": float(total), "payer": payer, "date": entry_date,
+        "split_mode": form_data["split_mode"], "split_type": split_type,
+        "participants": participants, "breakdown": breakdown, "who_owes_whom": plan["who_owes_whom"],
+    }
+
+    if not create_shared_expense_records(split_item, debt_items, expense_item):
+        flash("This shared bill was already saved - duplicate ignored.", "warning")
+        return redirect(url_for("money_owed"))
+
+    msg = f"Shared bill '{title}' saved: {len(debt_items)} entry/entries added to Money Owed"
+    if expense_item:
+        msg += f" and your share of {format_rupees(expense_item['amount'])} added to Expenses"
+    flash(msg + ".", "success")
+    return redirect(url_for("money_owed") + f"#shared-{split_id}")
+
+
+@app.route("/money-owed/split/<int:split_id>/delete", methods=["POST"])
+@login_required
+def delete_split(split_id):
+    result = delete_shared_expense_records(split_id)
+    if result is None:
+        flash("Shared bill not found.", "error")
+    else:
+        removed, kept = result
+        msg = f"Shared bill deleted: {removed} unpaid record(s) removed."
+        if kept:
+            msg += f" {kept} paid record(s) kept in your history."
+        flash(msg, "success")
+    return redirect(url_for("money_owed"))
+
+
+@app.route("/split-expense")
+@app.route("/split-expense/<path:rest>")
+def legacy_split_redirect(rest=None):
+    """Old Split Bill bookmarks land on the Money Owed split panel."""
+    return redirect(url_for("money_owed", panel="split"), code=301)
 
 
 @app.route("/money-owed/edit/<int:item_id>", methods=["GET", "POST"])
 @login_required
 def edit_money_owed(item_id):
     records = load_money_owed()
-    rooms = load_rooms()
-    target_idx = None
-    for idx, r in enumerate(records):
-        if r.get("id") == item_id:
-            target_idx = idx
-            break
-
-    if target_idx is None:
+    record = next((r for r in records if r.get("id") == item_id), None)
+    if record is None:
         flash("Record not found.", "error")
         return redirect(url_for("money_owed"))
 
-    target_record = records[target_idx]
+    back = _safe_next(url_for("money_owed"))
+    split = next((s for s in load_splits() if s.get("id") == record.get("split_id")), None) if record.get("split_id") else None
 
     if request.method == "POST":
-        raw_person = request.form.get("person", "").strip()
-        item_type = request.form.get("type", "they_owe_me").strip()
-        amount_raw = request.form.get("amount", "").strip()
-        date_val = request.form.get("date", "").strip() or date.today().isoformat()
-        reason = request.form.get("reason", "").strip()
-        note = request.form.get("note", "").strip()
-        status = request.form.get("status", "Pending").strip()
-
+        form = request.form
+        status = form.get("status", "").strip()
         try:
-            amount = round(float(amount_raw), 2)
-            if amount <= 0:
-                raise ValueError
-        except ValueError:
-            return render_template(
-                "edit_money_owed.html",
-                record=target_record,
-                error="Please enter a valid positive amount.",
-                today=date.today().isoformat(),
-                active_page="money_owed"
-            )
+            if status not in ("Pending", "Settled"):
+                raise ValueError("Please choose a valid status.")
+            clean = validate_debt_form(form, records, load_rooms())
+        except ValueError as exc:
+            shown = {**record, "person": form.get("person", record["person"]), "type": form.get("type", record["type"]),
+                     "amount": form.get("amount", record["amount"]), "date": form.get("date", record["date"]),
+                     "reason": form.get("reason", record["reason"]), "note": form.get("note", record["note"]),
+                     "status": status or record["status"]}
+            return render_template("edit_money_owed.html", record=shown, split=split, error=str(exc), back=back,
+                                   today=date.today().isoformat(), active_page="money_owed")
+        clean["status"] = status
+        update_money_owed_row(item_id, clean)
+        flash(f"Updated record for {clean['person']}.", "success")
+        if back.startswith("/money-owed/person/") and clean["person"].strip().lower() != record.get("person", "").strip().lower():
+            _, remaining_old, _ = _person_records(record.get("person", ""))
+            if not remaining_old:
+                return redirect(url_for("person_detail", person_name=clean["person"]))
+        return redirect(back)
 
-        if not raw_person:
-            return render_template(
-                "edit_money_owed.html",
-                record=target_record,
-                error="Person name is required.",
-                today=date.today().isoformat(),
-                active_page="money_owed"
-            )
+    return render_template("edit_money_owed.html", record=record, split=split, back=back,
+                           today=date.today().isoformat(), active_page="money_owed")
 
-        person = normalize_person_name(raw_person, records, rooms)
 
-        # Preserve split_id if linked
-        old_split_id = target_record.get("split_id")
-        updated_entry = {
-            "id": item_id,
-            "person": person,
-            "type": item_type if item_type in ["they_owe_me", "i_owe_them"] else "they_owe_me",
-            "amount": amount,
-            "date": date_val,
-            "reason": reason or "General",
-            "note": note,
-            "status": status if status in ["Pending", "Settled"] else "Pending"
-        }
-        if old_split_id:
-            updated_entry["split_id"] = old_split_id
+@app.route("/money-owed/settle/<int:item_id>", methods=["POST"])
+@login_required
+def settle_money_owed(item_id):
+    back = _safe_next(url_for("money_owed"))
+    raw_amount = request.form.get("amount", "").strip()
+    try:
+        amount = parse_money(raw_amount, "Payment amount") if raw_amount else None
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(back)
+    token = clean_form_token(request.form.get("settle_token"))
+    outcome, detail = settle_money_owed_row(item_id, amount, token)
+    messages = {
+        "not_found": ("Record not found.", "error"),
+        "already_settled": ("Already marked as paid.", "warning"),
+        "too_much": (f"Amount is more than the remaining amount ({format_rupees(detail)}).", "error"),
+        "settled": ("Marked as paid. Kept in your history.", "success"),
+        "partial": (f"Saved payment. {format_rupees(detail)} remaining.", "success"),
+        "duplicate": ("This payment was already saved - duplicate ignored.", "warning"),
+    }
+    text, category = messages[outcome]
+    flash(text, category)
+    return redirect(back)
 
-        records[target_idx] = updated_entry
-        save_money_owed(records)
-        flash(f"Updated record for {person}.", "success")
+
+@app.route("/money-owed/reopen/<int:item_id>", methods=["POST"])
+@login_required
+def reopen_money_owed(item_id):
+    outcome = reopen_money_owed_row(item_id)
+    messages = {
+        "not_found": ("Record not found.", "error"),
+        "already_pending": ("Already marked as unpaid.", "warning"),
+        "reopened": ("Marked as unpaid.", "success"),
+    }
+    text, category = messages[outcome]
+    flash(text, category)
+    return redirect(_safe_next(url_for("money_owed")))
+
+
+@app.route("/money-owed/delete/<int:item_id>", methods=["POST"])
+@login_required
+def delete_money_owed(item_id):
+    back = _safe_next(url_for("money_owed"))
+    deleted_person = delete_money_owed_row(item_id)
+    if deleted_person is not None:
+        flash("Transaction deleted.", "success")
+        if back.startswith("/money-owed/person/"):
+            _, remaining, _ = _person_records(deleted_person)
+            if not remaining:
+                return redirect(url_for("money_owed"))
+    else:
+        flash("Record not found or already deleted.", "error")
+    return redirect(back)
+
+
+@app.route("/money-owed/person/<path:person_name>", methods=["GET", "POST"])
+@login_required
+def person_detail(person_name):
+    records = load_money_owed()
+    display, mine, stats = _person_records(person_name, records)
+    if not mine:
+        flash("No transactions found for that person.", "error")
         return redirect(url_for("money_owed"))
 
+    if request.method == "POST":
+        return _create_manual_transaction(
+            request.form, records, load_rooms(), url_for("person_detail", person_name=display), person=display
+        )
+
     return render_template(
-        "edit_money_owed.html",
-        record=target_record,
+        "money_owed_person.html",
+        person=display,
+        records=mine,
+        stats=stats,
+        split_map={s["id"]: s for s in load_splits()},
+        entry_token=new_form_token(),
         today=date.today().isoformat(),
-        active_page="money_owed"
+        active_page="money_owed",
     )
 
 
-@app.route("/money-owed/toggle/<int:item_id>")
+@app.route("/money-owed/person/<path:person_name>/settle-all", methods=["POST"])
 @login_required
-def toggle_money_owed(item_id):
-    records = load_money_owed()
-    new_status = "Pending"
-    found = False
-    for r in records:
-        if r.get("id") == item_id:
-            new_status = "Settled" if r.get("status") == "Pending" else "Pending"
-            r["status"] = new_status
-            found = True
-            break
-    if found:
-        save_money_owed(records)
-        flash(f"Marked record as {new_status}.", "success")
+def settle_person_all(person_name):
+    display, mine, _ = _person_records(person_name)
+    if not mine:
+        flash("No transactions found for that person.", "error")
+        return redirect(url_for("money_owed"))
+    count = settle_all_for_person(display.strip().lower())
+    if count:
+        flash(f"Marked {count} unpaid record(s) with {display} as paid. History kept.", "success")
     else:
-        flash("Record not found.", "error")
-    return redirect(url_for("money_owed"))
+        flash(f"{display} has no unpaid records.", "warning")
+    return redirect(url_for("person_detail", person_name=display))
 
 
-@app.route("/money-owed/delete/<int:item_id>")
-@login_required
-def delete_money_owed(item_id):
-    records = load_money_owed()
-    new_records = [r for r in records if r.get("id") != item_id]
-    if len(new_records) < len(records):
-        save_money_owed(new_records)
-        flash("Record deleted successfully.", "success")
-    else:
-        flash("Record not found or already deleted.", "error")
-    return redirect(url_for("money_owed"))
+# ---------------------------------------------------------------
+# Rooms (roommate rosters used by the shared-expense form)
+# ---------------------------------------------------------------
+def _parse_members(members_raw):
+    members = []
+    for m in members_raw.split(","):
+        clean = " ".join(m.strip().split()).title()
+        if clean and not is_you(clean) and clean.lower() not in [x.lower() for x in members]:
+            members.append(clean)
+    return members
+
+
+def _validate_room_form(rooms, ignore_id=None):
+    name = " ".join(request.form.get("room_name", "").split())
+    if not name:
+        raise ValueError("Room name is required.")
+    if len(name) > MAX_NAME_LEN:
+        raise ValueError(f"Room name must be at most {MAX_NAME_LEN} characters.")
+    members = _parse_members(request.form.get("members", ""))
+    if not members:
+        raise ValueError("Add at least one roommate (comma separated).")
+    if len(members) > MAX_PARTICIPANTS:
+        raise ValueError(f"A room can have at most {MAX_PARTICIPANTS} roommates.")
+    if any(r.get("id") != ignore_id and r.get("name", "").strip().lower() == name.lower() for r in rooms):
+        raise ValueError(f"A room named '{name}' already exists.")
+    return name, members
+
 
 @app.route("/rooms/add", methods=["POST"])
 @login_required
 def add_room():
     rooms = load_rooms()
-    name = request.form.get("room_name", "").strip()
-    members_raw = request.form.get("members", "").strip()
-
-    if not name:
-        flash("Room name is required.", "error")
-        return redirect(url_for("split_expense"))
-
-    # Parse and clean member names
-    members = []
-    for m in members_raw.split(","):
-        clean_m = " ".join(m.strip().split()).title()
-        if clean_m and clean_m.lower() not in [x.lower() for x in members]:
-            members.append(clean_m)
-
-    new_room = {
-        "id": int(time.time() * 1000),
-        "name": name,
-        "members": members
-    }
-    rooms.append(new_room)
+    back = url_for("money_owed", panel="rooms")
+    try:
+        name, members = _validate_room_form(rooms)
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(back)
+    rooms.append({"id": unique_time_id(), "name": name, "members": members})
     save_rooms(rooms)
     flash(f"Room '{name}' created with {len(members)} roommate(s).", "success")
-    return redirect(url_for("split_expense"))
+    return redirect(back)
 
 
 @app.route("/rooms/edit/<int:room_id>", methods=["POST"])
 @login_required
 def edit_room(room_id):
     rooms = load_rooms()
+    back = url_for("money_owed", panel="rooms")
     target = next((r for r in rooms if r.get("id") == room_id), None)
     if not target:
         flash("Room not found.", "error")
-        return redirect(url_for("split_expense"))
-
-    name = request.form.get("room_name", "").strip()
-    members_raw = request.form.get("members", "").strip()
-
-    if not name:
-        flash("Room name cannot be empty.", "error")
-        return redirect(url_for("split_expense"))
-
-    members = []
-    for m in members_raw.split(","):
-        clean_m = " ".join(m.strip().split()).title()
-        if clean_m and clean_m.lower() not in [x.lower() for x in members]:
-            members.append(clean_m)
-
+        return redirect(back)
+    try:
+        name, members = _validate_room_form(rooms, ignore_id=room_id)
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(back)
     target["name"] = name
     target["members"] = members
     save_rooms(rooms)
-    flash(f"Room '{name}' updated successfully.", "success")
-    return redirect(url_for("split_expense"))
+    flash(f"Room '{name}' updated.", "success")
+    return redirect(back)
 
 
-@app.route("/rooms/delete/<int:room_id>", methods=["POST", "GET"])
+@app.route("/rooms/delete/<int:room_id>", methods=["POST"])
 @login_required
 def delete_room(room_id):
     rooms = load_rooms()
-    new_rooms = [r for r in rooms if r.get("id") != room_id]
-    if len(new_rooms) < len(rooms):
-        save_rooms(new_rooms)
-        flash("Room deleted successfully.", "success")
-    return redirect(url_for("split_expense"))
-
-@app.route("/split-expense", methods=["GET", "POST"])
-@login_required
-def split_expense():
-    splits_history = load_splits()
-    rooms = load_rooms()
-    owed_records = load_money_owed()
-
-    # Collect known people across rooms and money owed
-    known_people_set = set()
-    for rm in rooms:
-        for m in rm.get("members", []):
-            if m.strip():
-                known_people_set.add(m.strip())
-    for r in owed_records:
-        p = r.get("person", "").strip()
-        if p and p.lower() not in ["you", "me"]:
-            known_people_set.add(p)
-    known_people = sorted(list(known_people_set))
-
-    calculation_result = None
-    error = None
-
-    if request.method == "POST":
-        title = request.form.get("title", "").strip() or "Group Expense"
-        total_raw = request.form.get("total_amount", "").strip()
-        payer = request.form.get("payer", "You").strip() or "You"
-        split_mode = request.form.get("split_mode", "room").strip()  # "room" or "people"
-        split_type = request.form.get("split_type", "equal").strip()  # "equal" or "custom"
-        date_val = request.form.get("date", "").strip() or date.today().isoformat()
-        selected_room_id = request.form.get("room_id", "").strip()
-
-        sync_money_owed = request.form.get("sync_money_owed") == "yes"
-        sync_expense = request.form.get("sync_expense") == "yes"
-        expense_category = request.form.get("expense_category", "").strip() or "Food / Mess"
-        expense_payment_method = request.form.get("payment_method", "Cash").strip() or "Cash"
-        save_to_history = request.form.get("save_history") == "yes"
-
-        # Prepare form data snapshot to preserve inputs on any validation failure
-        form_data = {
-            "title": title,
-            "total_amount": total_raw,
-            "payer": payer,
-            "split_mode": split_mode,
-            "split_type": split_type,
-            "date": date_val,
-            "room_id": selected_room_id,
-            "room_participants": request.form.getlist("room_participants"),
-            "custom_people": request.form.get("custom_people", "").strip(),
-            "shares": {},
-            "sync_money_owed": sync_money_owed,
-            "sync_expense": sync_expense,
-            "expense_category": expense_category,
-            "payment_method": expense_payment_method,
-            "save_history": save_to_history
-        }
-
-        try:
-            total_amount = round(float(total_raw), 2)
-            if total_amount <= 0:
-                raise ValueError
-        except ValueError:
-            error = "Please enter a valid positive total bill amount."
-            return render_template(
-                "split_expense.html",
-                splits_history=list(reversed(splits_history)),
-                rooms=rooms,
-                known_people=known_people,
-                error=error,
-                form_data=form_data,
-                today=date.today().isoformat(),
-                active_page="split"
-            )
-
-        # Collect participants based on mode
-        participants = []
-        if split_mode == "room":
-            selected_participants = request.form.getlist("room_participants")
-            for p in selected_participants:
-                p_clean = normalize_person_name(p, owed_records, rooms)
-                if p_clean and p_clean.lower() not in [x.lower() for x in participants]:
-                    participants.append(p_clean)
-        else:
-            people_input = request.form.get("custom_people", "").strip()
-            raw_list = [p.strip() for p in people_input.split(",") if p.strip()]
-            for p in raw_list:
-                p_clean = "You" if p.lower() in ["you", "me", "myself"] else normalize_person_name(p, owed_records, rooms)
-                if p_clean and p_clean.lower() not in [x.lower() for x in participants]:
-                    participants.append(p_clean)
-
-        # Record shares in form_data for preservation
-        for p in participants:
-            form_data["shares"][p] = request.form.get(f"share_{p}", "")
-
-        if not participants:
-            error = "Please select or enter at least one participant sharing this bill."
-            return render_template(
-                "split_expense.html",
-                splits_history=list(reversed(splits_history)),
-                rooms=rooms,
-                known_people=known_people,
-                error=error,
-                form_data=form_data,
-                today=date.today().isoformat(),
-                active_page="split"
-            )
-
-        payer_clean = "You" if payer.lower() in ["you", "me", "myself"] else normalize_person_name(payer, owed_records, rooms)
-
-        breakdown = []
-        who_owes_whom = []
-
-        if split_type == "equal":
-            count = len(participants)
-            per_person = round(total_amount / count, 2)
-            for p_name in participants:
-                breakdown.append({
-                    "name": p_name,
-                    "share": per_person,
-                    "is_payer": (p_name.lower() == payer_clean.lower())
-                })
-                if p_name.lower() != payer_clean.lower():
-                    who_owes_whom.append(f"{p_name} owes {payer_clean} {format_rupees(per_person)}")
-        else:
-            # Custom shares: read form fields share_<person>
-            custom_total = 0.0
-            for p_name in participants:
-                field_key = f"share_{p_name}"
-                val_raw = request.form.get(field_key, "0").strip()
-                try:
-                    val = round(float(val_raw), 2)
-                except ValueError:
-                    val = 0.0
-                custom_total += val
-                breakdown.append({
-                    "name": p_name,
-                    "share": val,
-                    "is_payer": (p_name.lower() == payer_clean.lower())
-                })
-                if p_name.lower() != payer_clean.lower() and val > 0:
-                    who_owes_whom.append(f"{p_name} owes {payer_clean} {format_rupees(val)}")
-
-            # Precise difference calculation
-            diff = round(total_amount - custom_total, 2)
-            if abs(diff) > 0.01:
-                if diff > 0:
-                    diff_msg = f"Rs. {diff:,.2f} remains unallocated"
-                else:
-                    diff_msg = f"shares exceed total bill by Rs. {abs(diff):,.2f}"
-                error = f"Sum of individual shares ({format_rupees(custom_total)}) does not equal total bill ({format_rupees(total_amount)}) — {diff_msg}."
-                return render_template(
-                    "split_expense.html",
-                    splits_history=list(reversed(splits_history)),
-                    rooms=rooms,
-                    known_people=known_people,
-                    error=error,
-                    form_data=form_data,
-                    today=date.today().isoformat(),
-                    active_page="split"
-                )
-
-        split_id = int(time.time() * 1000)
-        sync_notices = []
-        is_user_payer = (payer_clean.lower() in ["you", "me"])
-
-        # 1. Sync Debts to Money Owed with split_id linking
-        if sync_money_owed:
-            owed_list = load_money_owed()
-            debts_added = 0
-
-            if is_user_payer:
-                # "You" paid for everyone. Anyone other than "You" owes "You"
-                for item in breakdown:
-                    if item["name"].lower() not in ["you", "me"] and item["share"] > 0:
-                        owed_list.append({
-                            "id": split_id + debts_added + 1,
-                            "split_id": split_id,
-                            "person": item["name"],
-                            "type": "they_owe_me",
-                            "amount": item["share"],
-                            "date": date_val,
-                            "reason": f"Split: {title}",
-                            "note": f"Share of {format_rupees(total_amount)} bill paid by You",
-                            "status": "Pending"
-                        })
-                        debts_added += 1
-                if debts_added > 0:
-                    sync_notices.append(f"Recorded {debts_added} roommate debt(s) in Money Owed")
-            else:
-                # Someone else paid (e.g. Ali).
-                # If "You" was among participants, "You" owes Ali
-                user_item = next((item for item in breakdown if item["name"].lower() in ["you", "me"]), None)
-                if user_item and user_item["share"] > 0:
-                    owed_list.append({
-                        "id": split_id + 1,
-                        "split_id": split_id,
-                        "person": payer_clean,
-                        "type": "i_owe_them",
-                        "amount": user_item["share"],
-                        "date": date_val,
-                        "reason": f"Split: {title}",
-                        "note": f"Your share of {format_rupees(total_amount)} bill paid by {payer_clean}",
-                        "status": "Pending"
-                    })
-                    sync_notices.append(f"Recorded debt of {format_rupees(user_item['share'])} to {payer_clean} in Money Owed")
-
-            if debts_added > 0 or any("Recorded debt" in n for n in sync_notices):
-                save_money_owed(owed_list)
-
-        # 2. Sync Personal Share to Expenses (Crucial: No double-counting!)
-        # Only record if "You" was a participant!
-        user_in_participants = any(item["name"].lower() in ["you", "me"] for item in breakdown)
-        if sync_expense and user_in_participants:
-            user_item = next((item for item in breakdown if item["name"].lower() in ["you", "me"]), None)
-            user_share = user_item["share"] if user_item else 0.0
-            if user_share > 0:
-                exp_list = load_expenses()
-                exp_list.append({
-                    "id": split_id + 99,
-                    "split_id": split_id,
-                    "name": f"{title} (My share)",
-                    "category": expense_category,
-                    "amount": user_share,
-                    "date": date_val,
-                    "note": f"Personal share of {format_rupees(total_amount)} {title} split",
-                    "payment_method": expense_payment_method
-                })
-                save_expenses(exp_list)
-                sync_notices.append(f"Recorded personal share of {format_rupees(user_share)} in Expenses")
-
-        # Save to splits history
-        if save_to_history:
-            new_split = {
-                "id": split_id,
-                "title": title,
-                "total_amount": total_amount,
-                "payer": payer_clean,
-                "date": date_val,
-                "split_mode": split_mode,
-                "split_type": split_type,
-                "participants": participants,
-                "breakdown": breakdown,
-                "who_owes_whom": who_owes_whom
-            }
-            splits_history.append(new_split)
-            save_splits(splits_history)
-
-        calculation_result = {
-            "id": split_id,
-            "title": title,
-            "total_amount": total_amount,
-            "payer": payer_clean,
-            "date": date_val,
-            "participants": participants,
-            "breakdown": breakdown,
-            "who_owes_whom": who_owes_whom
-        }
-
-        sync_message = " & ".join(sync_notices) if sync_notices else None
-        if sync_message:
-            flash(sync_message, "success")
-
-    return render_template(
-        "split_expense.html",
-        splits_history=list(reversed(splits_history)),
-        rooms=rooms,
-        known_people=known_people,
-        result=calculation_result,
-        today=date.today().isoformat(),
-        active_page="split"
-    )
+    remaining = [r for r in rooms if r.get("id") != room_id]
+    if len(remaining) < len(rooms):
+        save_rooms(remaining)
+        flash("Room deleted. Existing transactions are not affected.", "success")
+    else:
+        flash("Room not found.", "error")
+    return redirect(url_for("money_owed", panel="rooms"))
 
 
-@app.route("/split-expense/delete/<int:item_id>")
-@login_required
-def delete_split(item_id):
-    """
-    Delete a split bill record and cascade removal ONLY to debts/expenses generated by this split.
-    Manual debts and manual expenses remain completely untouched!
-    """
-    splits = load_splits()
-    splits = [s for s in splits if s.get("id") != item_id]
-    save_splits(splits)
+def _resolve_report_month(args, expenses, money_owed=None):
+    """Parse either ?month=YYYY-MM or separate ?month=MM&year=YYYY parameters."""
+    today = date.today()
+    years = {today.year, today.year - 1}
+    for row in list(expenses or []) + list(money_owed or []):
+        d = (row.get("date") or "").strip()
+        if len(d) >= 4 and d[:4].isdigit():
+            y = int(d[:4])
+            if 2000 <= y <= 2100:
+                years.add(y)
 
-    # Clean only debts linked with this split_id
-    money_owed_list = load_money_owed()
-    cleaned_owed = [r for r in money_owed_list if r.get("split_id") != item_id]
-    if len(cleaned_owed) < len(money_owed_list):
-        save_money_owed(cleaned_owed)
+    raw_month = (args.get("month") or "").strip()
+    raw_year = (args.get("year") or "").strip()
+    yr, mo = today.year, today.month
+    if re.fullmatch(r"\d{4}-\d{2}", raw_month):
+        cand_y, cand_m = map(int, raw_month.split("-"))
+        if 2000 <= cand_y <= 2100 and 1 <= cand_m <= 12:
+            yr, mo = cand_y, cand_m
+    elif re.fullmatch(r"\d{1,2}", raw_month) and re.fullmatch(r"\d{4}", raw_year):
+        cand_y, cand_m = int(raw_year), int(raw_month)
+        if 2000 <= cand_y <= 2100 and 1 <= cand_m <= 12:
+            yr, mo = cand_y, cand_m
+    elif re.fullmatch(r"\d{4}", raw_year):
+        cand_y = int(raw_year)
+        if 2000 <= cand_y <= 2100:
+            yr = cand_y
 
-    # Clean only expenses linked with this split_id
-    expenses_list = load_expenses()
-    cleaned_expenses = [e for e in expenses_list if e.get("split_id") != item_id]
-    if len(cleaned_expenses) < len(expenses_list):
-        save_expenses(cleaned_expenses)
-
-    flash("Split bill and associated debts/expenses removed successfully.", "success")
-    return redirect(url_for("split_expense"))
-
-
-@app.route("/split-expense/pdf/<int:item_id>")
-@login_required
-def split_expense_pdf(item_id):
-    splits = load_splits()
-    split_record = next((s for s in splits if s.get("id") == item_id), None)
-    if not split_record:
-        flash("Split bill record not found.", "error")
-        return redirect(url_for("split_expense"))
-
-    pdf_bytes = generate_split_bill_pdf(split_record)
-    safe_title = "".join(c for c in split_record.get("title", "split") if c.isalnum() or c in (' ', '_', '-')).strip().replace(" ", "_")
-    return Response(
-        pdf_bytes,
-        mimetype="application/pdf",
-        headers={"Content-Disposition": f"inline; filename=Hostelite_Split_{safe_title}_{item_id}.pdf"}
-    )
+    years.add(yr)
+    return f"{yr:04d}-{mo:02d}", yr, mo, sorted(years, reverse=True)
 
 
-@app.route("/split-expense/download-pdf/<int:item_id>")
-@login_required
-def download_split_expense_pdf(item_id):
-    splits = load_splits()
-    split_record = next((s for s in splits if s.get("id") == item_id), None)
-    if not split_record:
-        flash("Split bill record not found.", "error")
-        return redirect(url_for("split_expense"))
-
-    pdf_bytes = generate_split_bill_pdf(split_record)
-    safe_title = "".join(c for c in split_record.get("title", "split") if c.isalnum() or c in (' ', '_', '-')).strip().replace(" ", "_")
-    return Response(
-        pdf_bytes,
-        mimetype="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=Hostelite_Split_{safe_title}_{item_id}.pdf"}
-    )
-
-
-@app.route("/expense/pdf/<int:item_id>")
-@login_required
-def expense_pdf(item_id):
-    expenses = load_expenses()
-    exp = next((e for e in expenses if e.get("id") == item_id), None)
-    if not exp:
-        flash("Expense record not found.", "error")
-        return redirect(url_for("list_expenses"))
-
-    allowance_info = load_allowance()
-    total_expense = sum(float(e.get("amount", 0)) for e in expenses)
-    allowance_info["remaining"] = allowance_info["amount"] - total_expense
-
-    pdf_bytes = generate_expense_pdf(exp, allowance_info)
-    safe_name = "".join(c for c in exp.get("name", "expense") if c.isalnum() or c in (' ', '_', '-')).strip().replace(" ", "_")
-    return Response(
-        pdf_bytes,
-        mimetype="application/pdf",
-        headers={"Content-Disposition": f"inline; filename=Hostelite_Expense_{safe_name}_{item_id}.pdf"}
-    )
-
-
-@app.route("/expense/download-pdf/<int:item_id>")
-@login_required
-def download_expense_pdf(item_id):
-    expenses = load_expenses()
-    exp = next((e for e in expenses if e.get("id") == item_id), None)
-    if not exp:
-        flash("Expense record not found.", "error")
-        return redirect(url_for("list_expenses"))
-
-    allowance_info = load_allowance()
-    total_expense = sum(float(e.get("amount", 0)) for e in expenses)
-    allowance_info["remaining"] = allowance_info["amount"] - total_expense
-
-    pdf_bytes = generate_expense_pdf(exp, allowance_info)
-    safe_name = "".join(c for c in exp.get("name", "expense") if c.isalnum() or c in (' ', '_', '-')).strip().replace(" ", "_")
-    return Response(
-        pdf_bytes,
-        mimetype="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=Hostelite_Expense_{safe_name}_{item_id}.pdf"}
-    )
 def get_monthly_report_data(selected_month, user_id=None):
-    """Compile comprehensive report data for a specific YYYY-MM month."""
+    """Compile report figures strictly for the selected YYYY-MM month."""
     expenses = load_expenses(user_id=user_id)
     allowance_info = load_allowance(user_id=user_id)
     allowance = allowance_info["amount"]
-    month_expenses = [e for e in expenses if e.get("date", "").startswith(selected_month)]
-    total_spent = sum(float(e.get("amount", 0)) for e in month_expenses)
     try:
         yr, mo = map(int, selected_month.split("-"))
-        _, days_in_month = calendar.monthrange(yr, mo)
-        month_dt = date(yr, mo, 1)
-        month_label = month_dt.strftime("%B %Y")
+        if not (1 <= mo <= 12):
+            raise ValueError
+        selected_month = f"{yr:04d}-{mo:02d}"
     except (ValueError, TypeError):
-        month_label = selected_month
-        days_in_month = 30
+        today = date.today()
+        yr, mo = today.year, today.month
+        selected_month = f"{yr:04d}-{mo:02d}"
 
+    _, days_in_month = calendar.monthrange(yr, mo)
+    month_label = date(yr, mo, 1).strftime("%B %Y")
+
+    month_expenses = [e for e in expenses if e.get("date", "").startswith(selected_month)]
+    total_spent = sum(float(e.get("amount", 0)) for e in month_expenses)
     daily_average = round(total_spent / days_in_month, 2) if days_in_month > 0 else 0.0
+
+    day_totals = {}
+    for e in month_expenses:
+        d = e.get("date", "")
+        day_totals[d] = day_totals.get(d, 0.0) + float(e.get("amount", 0))
+
+    daily_labels = []
+    daily_data = []
+    for day_num in range(1, days_in_month + 1):
+        d = date(yr, mo, day_num)
+        daily_labels.append(d.strftime("%b %d"))
+        daily_data.append(round(day_totals.get(d.isoformat(), 0.0), 2))
+
     cat_map = {}
     for e in month_expenses:
         cat = e.get("category", "General").strip().capitalize() or "General"
@@ -2081,19 +2352,24 @@ def get_monthly_report_data(selected_month, user_id=None):
         payment_data.append(round(amt, 2))
 
     money_owed_records = load_money_owed(user_id=user_id)
-    others_owe_you = sum(float(r.get("amount", 0)) for r in money_owed_records if r.get("type") == "they_owe_me" and r.get("status") == "Pending")
-    you_owe_others = sum(float(r.get("amount", 0)) for r in money_owed_records if r.get("type") == "i_owe_them" and r.get("status") == "Pending")
+    month_owed = [r for r in money_owed_records if r.get("date", "").startswith(selected_month)]
+    others_owe_you = sum(float(r.get("amount", 0)) for r in month_owed if r.get("type") == "they_owe_me" and r.get("status") == "Pending")
+    you_owe_others = sum(float(r.get("amount", 0)) for r in month_owed if r.get("type") == "i_owe_them" and r.get("status") == "Pending")
+    settled_in_month = sum(float(r.get("amount", 0)) for r in month_owed if r.get("status") == "Settled")
 
     remaining = round(allowance - total_spent, 2) if allowance > 0 else 0.0
 
     return {
         "selected_month": selected_month,
         "month_label": month_label,
+        "days_in_month": days_in_month,
         "total_spent": total_spent,
         "expense_count": len(month_expenses),
         "daily_average": daily_average,
         "allowance": allowance,
         "remaining": remaining,
+        "daily_labels": daily_labels,
+        "daily_data": daily_data,
         "category_stats": category_stats,
         "category_labels": category_labels,
         "category_data": category_data,
@@ -2101,7 +2377,9 @@ def get_monthly_report_data(selected_month, user_id=None):
         "payment_labels": payment_labels,
         "payment_data": payment_data,
         "others_owe_you": others_owe_you,
-        "you_owe_others": you_owe_others
+        "you_owe_others": you_owe_others,
+        "settled_in_month": settled_in_month,
+        "money_owed_count": len(month_owed),
     }
 
 
@@ -2109,19 +2387,10 @@ def get_monthly_report_data(selected_month, user_id=None):
 @login_required
 def reports():
     expenses = load_expenses()
-    today = date.today()
-    current_month_str = today.strftime("%Y-%m")
-
-    available_months_set = {current_month_str}
-    for e in expenses:
-        d = e.get("date", "")
-        if len(d) >= 7:
-            available_months_set.add(d[:7])
-    available_months = sorted(list(available_months_set), reverse=True)
-
-    selected_month = request.args.get("month", current_month_str).strip()
-    if selected_month not in available_months:
-        selected_month = current_month_str
+    money_owed_records = load_money_owed()
+    selected_month, selected_year, selected_month_num, available_years = _resolve_report_month(
+        request.args, expenses, money_owed_records
+    )
 
     report_data = get_monthly_report_data(selected_month)
 
@@ -2132,40 +2401,33 @@ def reports():
         top_cats_text = "- None recorded\n"
 
     whatsapp_summary = (
-        f"*Hostelite Monthly Spending Report — {report_data['month_label']}*\n\n"
-        f"Total Spent: {format_rupees(report_data['total_spent'])}\n"
-        f"Daily Average: {format_rupees(report_data['daily_average'])}/day\n\n"
-        f"*Top Spending Categories:*\n"
+        f"*Hostelite Monthly Report - {report_data['month_label']}*\n\n"
+        f"Total Expenses: {format_rupees(report_data['total_spent'])}\n"
+        f"Average Per Day: {format_rupees(report_data['daily_average'])}/day\n\n"
+        f"*Top Categories:*\n"
         f"{top_cats_text}\n"
-        f"*Budget Status:*\n"
-        f"- Allowance: {format_rupees(report_data['allowance'])}\n"
-        f"- Balance: {format_rupees(report_data['remaining'])}\n\n"
-        f"*Outstanding Money Owed:*\n"
-        f"- Others owe you: {format_rupees(report_data['others_owe_you'])}\n"
-        f"- You owe others: {format_rupees(report_data['you_owe_others'])}\n\n"
-        f"Generated by Hostelite Finance System"
+        f"*Budget:*\n"
+        f"- Monthly Budget: {format_rupees(report_data['allowance'])}\n"
+        f"- Money Left: {format_rupees(report_data['remaining'])}\n\n"
+        f"*Money Owed ({report_data['month_label']}):*\n"
+        f"- Friends owe you: {format_rupees(report_data['others_owe_you'])}\n"
+        f"- You owe friends: {format_rupees(report_data['you_owe_others'])}\n\n"
+        f"Hostelite Finance"
     )
 
-    all_time_spent = sum(float(e.get("amount", 0)) for e in expenses)
-    seven_days_ago = today - timedelta(days=6)
-    last_7_days_labels = []
-    last_7_days_data = []
-    for i in range(6, -1, -1):
-        d = today - timedelta(days=i)
-        d_str = d.isoformat()
-        last_7_days_labels.append(d.strftime("%b %d"))
-        day_total = sum(float(e.get("amount", 0)) for e in expenses if e.get("date") == d_str)
-        last_7_days_data.append(round(day_total, 2))
+    month_choices = [{"num": m, "name": calendar.month_name[m]} for m in range(1, 13)]
 
     return render_template(
         "reports.html",
-        available_months=available_months,
         selected_month=selected_month,
+        selected_year=selected_year,
+        selected_month_num=selected_month_num,
+        available_years=available_years,
+        month_choices=month_choices,
         report_data=report_data,
         whatsapp_summary=whatsapp_summary,
-        all_time_spent=all_time_spent,
-        last_7_days_labels_json=json.dumps(last_7_days_labels),
-        last_7_days_data_json=json.dumps(last_7_days_data),
+        daily_labels_json=json.dumps(report_data["daily_labels"]),
+        daily_data_json=json.dumps(report_data["daily_data"]),
         category_labels_json=json.dumps(report_data["category_labels"]),
         category_data_json=json.dumps(report_data["category_data"]),
         payment_labels_json=json.dumps(report_data["payment_labels"]),
@@ -2177,11 +2439,11 @@ def reports():
 @app.route("/reports/download-pdf")
 @login_required
 def download_pdf_report():
-    month = request.args.get("month", date.today().strftime("%Y-%m")).strip()
-    report_data = get_monthly_report_data(month)
+    selected_month, _, _, _ = _resolve_report_month(request.args, load_expenses(), load_money_owed())
+    report_data = get_monthly_report_data(selected_month)
     pdf_bytes = generate_monthly_report_pdf(report_data)
 
-    safe_filename = f"Hostelite_Report_{month}.pdf"
+    safe_filename = f"Hostelite_Report_{selected_month}.pdf"
     return Response(
         pdf_bytes,
         mimetype="application/pdf",

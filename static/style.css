@@ -1329,63 +1329,8 @@ h1 {
 }
 
 /* -------------------------------------------------------------
-   Bill Splitter & Analytics
+   Shared Expense history tags
 ------------------------------------------------------------- */
-.result-card {
-    margin-bottom: 25px;
-    border-color: #bfdbfe;
-    background-color: #f8fbff;
-}
-
-.breakdown-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-    gap: 12px;
-    margin: 16px 0;
-}
-
-.breakdown-card {
-    background: #ffffff;
-    border: 1px solid #e2e8f0;
-    border-radius: 8px;
-    padding: 12px;
-    text-align: center;
-}
-
-.breakdown-card h4 {
-    margin: 0 0 6px 0;
-    font-size: 14px;
-    color: #1e293b;
-}
-
-.payer-card {
-    border-color: #93c5fd;
-    background-color: #eff6ff;
-}
-
-.owes-box {
-    background: #ffffff;
-    border: 1px solid #e2e8f0;
-    border-radius: 8px;
-    padding: 14px;
-    margin-top: 14px;
-}
-
-.owes-box h3 {
-    margin: 0 0 8px 0;
-    font-size: 14px;
-}
-
-.owes-box ul {
-    margin: 0;
-    padding-left: 20px;
-}
-
-.owes-box li {
-    margin: 4px 0;
-    font-size: 14px;
-}
-
 .split-history-lines {
     margin-top: 5px;
     display: flex;
@@ -1441,6 +1386,37 @@ h1 {
     border-radius: 10px;
     padding: 18px;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+.chart-card-wide {
+    grid-column: 1 / -1;
+}
+
+.month-filter-form {
+    display: flex;
+    gap: 12px;
+    align-items: flex-end;
+    flex-wrap: wrap;
+}
+
+.month-filter-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.month-filter-group label {
+    font-size: 12px;
+    font-weight: 600;
+    color: #475569;
+}
+
+.month-filter-group select {
+    padding: 7px 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    font-size: 14px;
+    background: #ffffff;
 }
 
 .chart-card h3 {
@@ -1748,7 +1724,7 @@ h1 {
 }
 
 /* -------------------------------------------------------------
-   Sync Settings Box (Split Bill)
+   Shared Expense Settings Box
 ------------------------------------------------------------- */
 .sync-settings-box {
     background: #f0f7ff;
@@ -2122,17 +2098,18 @@ h1 {
     }
 
     .expense-actions {
-        display: grid;
-        grid-template-columns: repeat(4, 1fr);
+        display: flex;
+        flex-wrap: wrap;
         gap: 6px;
         width: 100%;
     }
 
     .expense-actions .btn {
+        flex: 1;
         justify-content: center;
         text-align: center;
         min-height: var(--touch-min);
-        padding: 6px 4px;
+        padding: 6px 8px;
         font-size: 12px;
     }
 
@@ -2197,23 +2174,6 @@ h1 {
         font-size: 22px;
     }
 
-    /* Touch-friendly Modals */
-    .modal-box {
-        width: 92%;
-        max-width: 440px;
-        padding: 18px 16px;
-        margin: 16px;
-    }
-
-    .modal-close {
-        min-width: var(--touch-min);
-        min-height: var(--touch-min);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 22px;
-    }
-
     /* Auth Screens */
     .auth-wrapper {
         padding: 18px 12px;
@@ -2244,11 +2204,6 @@ h1 {
 
     .brand-suffix {
         display: none;
-    }
-
-    .expense-actions {
-        grid-template-columns: repeat(2, 1fr);
-        gap: 6px;
     }
 
     .btn {
@@ -2444,62 +2399,7 @@ h1 {
 }
 
 /* -------------------------------------------------------------
-   Modal Dialog (WhatsApp PDF Sharing Fallback)
-------------------------------------------------------------- */
-.modal-backdrop {
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100vw;
-    height: 100vh;
-    background: rgba(15, 23, 42, 0.5);
-    z-index: 10000;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-    backdrop-filter: blur(2px);
-}
-
-.modal-box {
-    background: #ffffff;
-    border-radius: 10px;
-    max-width: 480px;
-    width: 100%;
-    padding: 20px;
-    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.15);
-    border: 1px solid #e2e8f0;
-    animation: modalPop 0.2s ease-out forwards;
-}
-
-@keyframes modalPop {
-    from { opacity: 0; transform: scale(0.96); }
-    to { opacity: 1; transform: scale(1); }
-}
-
-.modal-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    border-bottom: 1px solid #f1f5f9;
-    padding-bottom: 10px;
-}
-
-.modal-close {
-    background: none;
-    border: none;
-    font-size: 22px;
-    line-height: 1;
-    color: #94a3b8;
-    cursor: pointer;
-}
-
-.modal-close:hover {
-    color: #0f172a;
-}
-
-/* -------------------------------------------------------------
-   Split Bill Live Balance Tracker Bar
+   Shared Expense Live Balance Bar
 ------------------------------------------------------------- */
 .shares-balance-bar {
     margin: 12px 0 14px 0;
@@ -2678,5 +2578,124 @@ h1 {
     letter-spacing: 0.5px;
 }
 
+/* -------------------------------------------------------------
+   Unified Money Owed: panels, settle forms, shared badges
+------------------------------------------------------------- */
+[hidden] { display: none !important; }
 
+.mo-tabs {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid #e2e8f0;
+    margin-bottom: 16px;
+}
 
+.mo-tab {
+    padding: 9px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    color: #475569;
+    text-decoration: none;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+}
+
+.mo-tab:hover { color: #0f172a; }
+
+.mo-tab.active {
+    color: #1d4ed8;
+    border-bottom-color: #1d4ed8;
+}
+
+.split-box {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 14px;
+}
+
+.split-box-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.split-box-head h4 { margin: 0; font-size: 13px; color: #0f172a; }
+
+.split-label { display: block; font-weight: 600; font-size: 13px; margin-bottom: 6px; }
+
+.split-checklist { display: flex; gap: 14px; flex-wrap: wrap; }
+
+.split-check { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; cursor: pointer; }
+
+.split-chips { margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+.split-shares-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 12px;
+}
+
+.split-preview { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.room-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 12px;
+}
+
+.room-card {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 12px;
+}
+
+.room-card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.room-edit { margin-top: 8px; }
+.room-edit summary { cursor: pointer; font-size: 12px; font-weight: 600; color: #1d4ed8; }
+.room-edit form { margin-top: 10px; }
+
+.inline-form { display: inline-flex; margin: 0; }
+
+.settle-form { display: inline-flex; gap: 5px; align-items: center; margin: 0; }
+
+.settle-amount {
+    width: 110px;
+    padding: 5px 8px;
+    font-size: 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+}
+
+.expense-actions { flex-wrap: wrap; align-items: center; }
+
+.badge-shared {
+    background-color: #e0f2fe;
+    color: #075985;
+    text-decoration: none;
+}
+
+.person-link { color: inherit; text-decoration: none; }
+.person-link:hover { text-decoration: underline; }
+
+.person-card-footer { gap: 6px; }
+
+@media (max-width: 640px) {
+    .expense-actions { display: flex; flex-wrap: wrap; }
+    .expense-actions .settle-form { flex: 1 1 100%; }
+    .expense-actions .settle-amount { flex: 1; width: auto; min-width: 0; }
+    .expense-actions .btn { flex: 1; }
+    .expense-actions .inline-form { flex: 1; }
+    .expense-actions .inline-form .btn { width: 100%; }
+}

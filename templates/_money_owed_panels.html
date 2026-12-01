@@ -1,0 +1,433 @@
+{# Add-transaction / split-expense / rooms panels for the Money Owed page. #}
+{% set sf = split_form if split_form is defined else none %}
+{% set default_mode = (sf.split_mode if sf else ('room' if rooms|length > 0 else 'people')) %}
+
+<div class="card form-card-wide mo-panels" id="mo-panels" style="margin-top: 25px;">
+    <div class="mo-tabs" role="tablist">
+        <a href="{{ url_for('money_owed', panel='transaction') }}" class="mo-tab" role="tab" data-panel="transaction">Add Entry</a>
+        <a href="{{ url_for('money_owed', panel='split') }}" class="mo-tab" role="tab" data-panel="split">Split a Bill</a>
+        <a href="{{ url_for('money_owed', panel='rooms') }}" class="mo-tab" role="tab" data-panel="rooms">Rooms &amp; Roommates</a>
+    </div>
+
+    <!-- 1. Single entry -->
+    <section class="mo-panel" id="panel-transaction" role="tabpanel" {% if panel != 'transaction' %}hidden{% endif %}>
+        <form method="POST" action="/money-owed" class="ledger-form" onsubmit="lockSubmit(this);">
+            <input type="hidden" name="entry_token" value="{{ entry_token }}">
+            <div class="form-grid-3">
+                <div class="form-group">
+                    <label for="person">Friend's Name *</label>
+                    <input type="text" id="person" name="person" maxlength="100" placeholder="e.g. Ali, Hamza, Saad" list="known-people-list" required>
+                    <datalist id="known-people-list">
+                        {% for p in known_people %}<option value="{{ p }}"></option>{% endfor %}
+                    </datalist>
+                </div>
+                <div class="form-group">
+                    <label for="type">Who Owes Whom? *</label>
+                    <select id="type" name="type" required>
+                        <option value="they_owe_me" selected>They owe me (I paid for them)</option>
+                        <option value="i_owe_them">I owe them (They paid for me)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="amount">Amount (Rs.) *</label>
+                    <input type="number" id="amount" name="amount" step="0.01" min="0.01" placeholder="e.g. 500" required>
+                </div>
+            </div>
+            <div class="form-grid-3">
+                <div class="form-group">
+                    <label for="date">Date *</label>
+                    <input type="date" id="date" name="date" value="{{ today }}" required>
+                </div>
+                <div class="form-group">
+                    <label for="reason">Reason</label>
+                    <input type="text" id="reason" name="reason" maxlength="200" placeholder="e.g. Dinner share, WiFi bill, Book loan">
+                </div>
+                <div class="form-group">
+                    <label for="note">Optional Note</label>
+                    <input type="text" id="note" name="note" maxlength="1000" placeholder="e.g. Will pay back on Sunday">
+                </div>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm" id="save-debt-btn">Save Entry</button>
+        </form>
+    </section>
+
+    <!-- 2. Shared bill (equal / custom split) -->
+    <section class="mo-panel" id="panel-split" role="tabpanel" {% if panel != 'split' %}hidden{% endif %}>
+        <p class="text-muted" style="margin-bottom: 12px;">
+            Split one bill between multiple people. Each person's share is added to Money Owed automatically.
+        </p>
+        {% if split_error is defined and split_error %}
+            <div class="alert alert-danger" role="alert">{{ split_error }}</div>
+        {% endif %}
+        <form method="POST" action="/money-owed/split" class="ledger-form" id="split-form" onsubmit="return submitSplit(this);">
+            <input type="hidden" name="split_token" value="{{ split_token }}">
+
+            <div class="form-grid-3">
+                <div class="form-group">
+                    <label for="title">Expense Title *</label>
+                    <input type="text" id="title" name="title" maxlength="200" placeholder="e.g. Mess Dinner, WiFi Bill" value="{{ sf.title if sf else '' }}" required>
+                </div>
+                <div class="form-group">
+                    <label for="total_amount">Total Bill Amount (Rs.) *</label>
+                    <input type="number" id="total_amount" name="total_amount" step="0.01" min="0.01" placeholder="e.g. 3000" value="{{ sf.total_amount if sf else '' }}" required oninput="refreshSplit()">
+                </div>
+                <div class="form-group">
+                    <label for="split_date">Date *</label>
+                    <input type="date" id="split_date" name="date" value="{{ sf.date if sf else today }}" required>
+                </div>
+            </div>
+
+            <div class="form-grid-2">
+                <div class="form-group">
+                    <label for="split_mode">Split With *</label>
+                    <select id="split_mode" name="split_mode" onchange="toggleSplitMode()">
+                        <option value="room" {% if default_mode == 'room' %}selected{% endif %}>A saved room</option>
+                        <option value="people" {% if default_mode == 'people' %}selected{% endif %}>Other people (type names)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="split_type">How to Split *</label>
+                    <select id="split_type" name="split_type" onchange="refreshSplit()">
+                        <option value="equal" {% if not sf or sf.split_type == 'equal' %}selected{% endif %}>Equally (same for everyone)</option>
+                        <option value="custom" {% if sf and sf.split_type == 'custom' %}selected{% endif %}>Custom amounts (different shares)</option>
+                    </select>
+                </div>
+            </div>
+
+            <div id="mode-room-section" class="split-box" {% if default_mode != 'room' %}hidden{% endif %}>
+                {% if rooms|length == 0 %}
+                    <p class="text-muted">No saved rooms yet. Add one in the "Rooms &amp; Roommates" tab, or choose "Other people".</p>
+                {% else %}
+                    <div class="form-group">
+                        <label for="room_id">Room</label>
+                        <select id="room_id" name="room_id" onchange="onRoomChanged()" style="max-width: 300px;">
+                            {% for rm in rooms %}
+                                <option value="{{ rm.id }}" data-members="{{ rm.members | join(',') }}" {% if sf and sf.room_id == rm.id|string %}selected{% endif %}>{{ rm.name }} ({{ rm.members|length }} members)</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <label class="split-label">Who is sharing this bill?</label>
+                    <div id="room-members-checklist" class="split-checklist"></div>
+                {% endif %}
+            </div>
+
+            <div id="mode-people-section" class="split-box" {% if default_mode != 'people' %}hidden{% endif %}>
+                <label for="custom_people" class="split-label">People sharing this bill (comma separated; "You" means yourself) *</label>
+                <input type="text" id="custom_people" name="custom_people" placeholder="e.g. You, Ali, Ahmed" value="{{ sf.custom_people if sf else 'You, ' }}" oninput="refreshSplit()">
+                {% if known_people|length > 0 %}
+                    <div class="split-chips">
+                        <span class="text-muted" style="font-size: 12px;">Quick add:</span>
+                        {% for p in known_people %}
+                            <button type="button" class="category-chip" data-name="{{ p }}" onclick="addPersonToSplit(this.dataset.name)">+ {{ p }}</button>
+                        {% endfor %}
+                    </div>
+                {% endif %}
+            </div>
+
+            <div class="form-group" style="margin-top: 14px;">
+                <label for="payer">Who paid the full bill? *</label>
+                <select id="payer" name="payer" onchange="refreshSplit()" style="max-width: 320px;">
+                    <option value="You" selected>You (paid from pocket)</option>
+                </select>
+                <small class="form-hint">The payer does not have to be one of the people sharing the bill.</small>
+            </div>
+
+            <div id="custom-shares-container" class="split-box" style="margin-top: 14px;" hidden>
+                <div class="split-box-head">
+                    <h4>Custom share per person (Rs.)</h4>
+                    <button type="button" class="btn btn-outline btn-sm" onclick="autoDistributeEqualShares()">Fill equally</button>
+                </div>
+                <div id="custom-shares-grid" class="split-shares-grid"></div>
+                <div id="custom-shares-balance-bar" class="shares-balance-bar shares-balance-match" style="margin-top: 12px; display: none;"></div>
+            </div>
+
+            <div id="equal-preview" class="split-box" style="margin-top: 14px;" hidden>
+                <h4 style="margin: 0 0 6px 0;">Preview</h4>
+                <div id="equal-preview-body" class="split-preview"></div>
+            </div>
+
+            <div class="sync-settings-box" style="margin-top: 16px;">
+                <div class="form-group form-checkbox" style="margin-bottom: 6px;">
+                    <label>
+                        <input type="checkbox" name="sync_expense" value="yes" {% if not sf or sf.sync_expense %}checked{% endif %}>
+                        <strong>Add my share to Expenses too</strong>
+                    </label>
+                    <small class="form-hint">Only your own share is added to your expenses, not everyone else's.</small>
+                </div>
+                <div class="form-grid-2" style="margin-top: 10px;">
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="expense_category">Category for my share</label>
+                        <input type="text" id="expense_category" name="expense_category" maxlength="100" value="{{ sf.expense_category if sf else 'Food / Mess' }}">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="payment_method">Payment method</label>
+                        {% set current_pm = sf.payment_method if sf else 'Cash' %}
+                        <select id="payment_method" name="payment_method">
+                            {% for pm in ['Cash', 'Easypaisa', 'JazzCash', 'Bank / Card', 'Other'] %}
+                                <option value="{{ pm }}" {% if current_pm == pm %}selected{% endif %}>{{ pm }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+            </div>
+
+            <button type="submit" class="btn btn-primary" style="margin-top: 14px;">Save Shared Bill</button>
+        </form>
+    </section>
+
+    <!-- 3. Rooms -->
+    <section class="mo-panel" id="panel-rooms" role="tabpanel" {% if panel != 'rooms' %}hidden{% endif %}>
+        {% if rooms|length == 0 %}
+            <p class="text-muted">No saved rooms yet. Add your room below to easily split bills with your roommates.</p>
+        {% else %}
+            <div class="room-grid">
+                {% for rm in rooms %}
+                    <div class="room-card">
+                        <div class="room-card-head">
+                            <strong>{{ rm.name }}</strong>
+                            {% set room_confirm = "Delete room '" ~ rm.name ~ "'? Your saved entries won't be affected." %}
+                            <form method="POST" action="/rooms/delete/{{ rm.id }}" class="inline-form" onsubmit='return confirm({{ room_confirm | tojson }});'>
+                                <button type="submit" class="btn btn-sm btn-delete">Delete</button>
+                            </form>
+                        </div>
+                        <div class="text-muted" style="font-size: 12px;"><strong>Members:</strong> {{ rm.members | join(', ') }}</div>
+                        <details class="room-edit">
+                            <summary>Edit room</summary>
+                            <form method="POST" action="/rooms/edit/{{ rm.id }}">
+                                <div class="form-group">
+                                    <label>Room name *</label>
+                                    <input type="text" name="room_name" value="{{ rm.name }}" maxlength="100" required>
+                                </div>
+                                <div class="form-group">
+                                    <label>Roommates (comma separated) *</label>
+                                    <input type="text" name="members" value="{{ rm.members | join(', ') }}" required>
+                                </div>
+                                <button type="submit" class="btn btn-primary btn-sm">Save Changes</button>
+                            </form>
+                        </details>
+                    </div>
+                {% endfor %}
+            </div>
+        {% endif %}
+
+        <h4 style="margin: 16px 0 10px 0;">+ Add New Room</h4>
+        <form method="POST" action="/rooms/add" class="ledger-form" onsubmit="lockSubmit(this);">
+            <div class="form-grid-2">
+                <div class="form-group">
+                    <label for="room_name">Room name *</label>
+                    <input type="text" id="room_name" name="room_name" maxlength="100" placeholder="e.g. Room 204, Flat B-2" required>
+                </div>
+                <div class="form-group">
+                    <label for="room_members">Roommates (comma separated) *</label>
+                    <input type="text" id="room_members" name="members" placeholder="e.g. Ali, Ahmed, Saad" required>
+                </div>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">Save Room</button>
+        </form>
+    </section>
+</div>
+
+<script>
+    var INITIAL_SPLIT = {{ (sf if sf else none) | tojson }};
+
+    /* ---------- tabs ---------- */
+    function showPanel(name) {
+        document.querySelectorAll('.mo-panel').forEach(function (p) { p.hidden = (p.id !== 'panel-' + name); });
+        document.querySelectorAll('.mo-tab').forEach(function (t) { t.classList.toggle('active', t.dataset.panel === name); });
+    }
+    document.querySelectorAll('.mo-tab').forEach(function (tab) {
+        tab.addEventListener('click', function (ev) { ev.preventDefault(); showPanel(tab.dataset.panel); });
+    });
+
+    function lockSubmit(form) {
+        var btn = form.querySelector('button[type="submit"]');
+        if (btn) { btn.disabled = true; setTimeout(function () { btn.disabled = false; }, 4000); }
+    }
+
+    /* ---------- split calculator (mirrors the server rules, in integer cents) ---------- */
+    function toCents(v) { var n = parseFloat(v); return isNaN(n) ? 0 : Math.round(n * 100); }
+    function money(cents) { return 'Rs. ' + (cents / 100).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
+    function isYou(n) { return ['you', 'me', 'myself'].indexOf(n.trim().toLowerCase()) !== -1; }
+
+    function equalShares(totalCents, names, payer) {
+        var n = names.length, base = Math.floor(totalCents / n), extra = totalCents - base * n;
+        var shares = names.map(function () { return base; });
+        var order = names.map(function (_, i) { return i; }).sort(function (a, b) {
+            var pa = names[a].toLowerCase() === payer.toLowerCase() ? 0 : 1;
+            var pb = names[b].toLowerCase() === payer.toLowerCase() ? 0 : 1;
+            return pa - pb || a - b;
+        });
+        for (var k = 0; k < extra; k++) shares[order[k]] += 1;
+        return shares;
+    }
+
+    function splitMode() { return document.getElementById('split_mode').value; }
+    function splitType() { return document.getElementById('split_type').value; }
+
+    function getParticipants() {
+        var out = [];
+        if (splitMode() === 'room') {
+            document.querySelectorAll('input[name="room_participants"]:checked').forEach(function (cb) { out.push(cb.value); });
+        } else {
+            document.getElementById('custom_people').value.split(',').forEach(function (p) {
+                var c = p.trim().replace(/\s+/g, ' ');
+                if (!c) return;
+                if (isYou(c)) c = 'You';
+                if (!out.some(function (x) { return x.toLowerCase() === c.toLowerCase(); })) out.push(c);
+            });
+        }
+        return out;
+    }
+
+    function toggleSplitMode() {
+        var room = splitMode() === 'room';
+        document.getElementById('mode-room-section').hidden = !room;
+        document.getElementById('mode-people-section').hidden = room;
+        if (room) onRoomChanged(); else refreshSplit();
+    }
+
+    function onRoomChanged() {
+        var sel = document.getElementById('room_id');
+        var list = document.getElementById('room-members-checklist');
+        if (!sel || !list || !sel.options[sel.selectedIndex]) { refreshSplit(); return; }
+        var members = (sel.options[sel.selectedIndex].getAttribute('data-members') || '').split(',')
+            .map(function (m) { return m.trim(); }).filter(Boolean);
+        var candidates = ['You'].concat(members.filter(function (m) { return !isYou(m); }));
+        var restored = INITIAL_SPLIT && Array.isArray(INITIAL_SPLIT.room_participants) && INITIAL_SPLIT.room_participants.length > 0;
+        list.innerHTML = '';
+        candidates.forEach(function (person) {
+            var label = document.createElement('label');
+            label.className = 'split-check';
+            var cb = document.createElement('input');
+            cb.type = 'checkbox'; cb.name = 'room_participants'; cb.value = person;
+            cb.checked = restored ? INITIAL_SPLIT.room_participants.indexOf(person) !== -1 : true;
+            cb.onchange = refreshSplit;
+            label.appendChild(cb);
+            label.appendChild(document.createTextNode(' ' + person));
+            list.appendChild(label);
+        });
+        refreshSplit();
+    }
+
+    function addPersonToSplit(name) {
+        var input = document.getElementById('custom_people');
+        var cur = input.value.split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+        if (!cur.some(function (x) { return x.toLowerCase() === name.toLowerCase(); })) {
+            cur.push(name);
+            input.value = cur.join(', ');
+            refreshSplit();
+        }
+    }
+
+    var _payerRestored = false;
+    function updatePayerOptions() {
+        var sel = document.getElementById('payer');
+        var current = sel.value;
+        if (INITIAL_SPLIT && INITIAL_SPLIT.payer && !_payerRestored) { current = INITIAL_SPLIT.payer; _payerRestored = true; }
+        var cands = ['You'];
+        getParticipants().forEach(function (p) { if (cands.indexOf(p) === -1) cands.push(p); });
+        sel.innerHTML = '';
+        cands.forEach(function (c) {
+            var o = document.createElement('option');
+            o.value = c; o.textContent = c === 'You' ? 'You (paid from pocket)' : c;
+            if (c === current) o.selected = true;
+            sel.appendChild(o);
+        });
+    }
+
+    function buildCustomShareInputs() {
+        var grid = document.getElementById('custom-shares-grid');
+        var previous = {};
+        grid.querySelectorAll('input').forEach(function (i) { previous[i.dataset.person] = i.value; });
+        grid.innerHTML = '';
+        var names = getParticipants();
+        var restored = (INITIAL_SPLIT && INITIAL_SPLIT.shares) || {};
+        var eq = names.length ? equalShares(toCents(document.getElementById('total_amount').value), names, document.getElementById('payer').value) : [];
+        names.forEach(function (p, idx) {
+            var box = document.createElement('div');
+            box.className = 'form-group';
+            box.style.marginBottom = '0';
+            var lbl = document.createElement('label');
+            lbl.textContent = p + ' (Rs.)';
+            var inp = document.createElement('input');
+            inp.type = 'number'; inp.step = '0.01'; inp.min = '0'; inp.name = 'share_' + p; inp.dataset.person = p;
+            inp.value = previous[p] !== undefined ? previous[p] : (restored[p] !== undefined && restored[p] !== '' ? restored[p] : (eq[idx] / 100).toFixed(2));
+            inp.oninput = updateBalanceBar;
+            box.appendChild(lbl); box.appendChild(inp);
+            grid.appendChild(box);
+        });
+    }
+
+    function autoDistributeEqualShares() {
+        var names = getParticipants();
+        if (!names.length) return;
+        var eq = equalShares(toCents(document.getElementById('total_amount').value), names, document.getElementById('payer').value);
+        names.forEach(function (p, i) {
+            var inp = document.querySelector('#custom-shares-grid input[data-person="' + p.replace(/"/g, '\\"') + '"]');
+            if (inp) inp.value = (eq[i] / 100).toFixed(2);
+        });
+        updateBalanceBar();
+    }
+
+    function updateBalanceBar() {
+        var bar = document.getElementById('custom-shares-balance-bar');
+        if (splitType() !== 'custom') { bar.style.display = 'none'; return; }
+        var total = toCents(document.getElementById('total_amount').value), sum = 0;
+        document.querySelectorAll('#custom-shares-grid input').forEach(function (i) { sum += toCents(i.value); });
+        var diff = total - sum;
+        bar.style.display = 'flex';
+        if (diff === 0) {
+            bar.className = 'shares-balance-bar shares-balance-match';
+            bar.textContent = 'Shares match the total: ' + money(sum) + ' = ' + money(total);
+        } else if (diff > 0) {
+            bar.className = 'shares-balance-bar shares-balance-under';
+            bar.textContent = money(diff) + ' left to add (entered ' + money(sum) + ' of ' + money(total) + ')';
+        } else {
+            bar.className = 'shares-balance-bar shares-balance-over';
+            bar.textContent = 'Shares are over the total by ' + money(-diff) + ' (entered ' + money(sum) + ' of ' + money(total) + ')';
+        }
+    }
+
+    function updateEqualPreview() {
+        var box = document.getElementById('equal-preview');
+        var body = document.getElementById('equal-preview-body');
+        var names = getParticipants(), total = toCents(document.getElementById('total_amount').value);
+        if (splitType() !== 'equal' || !names.length || total <= 0) { box.hidden = true; return; }
+        var shares = equalShares(total, names, document.getElementById('payer').value);
+        body.innerHTML = '';
+        names.forEach(function (n, i) {
+            var chip = document.createElement('span');
+            chip.className = 'history-tag';
+            chip.textContent = n + ': ' + money(shares[i]);
+            body.appendChild(chip);
+        });
+        box.hidden = false;
+    }
+
+    function refreshSplit() {
+        updatePayerOptions();
+        var custom = splitType() === 'custom';
+        document.getElementById('custom-shares-container').hidden = !custom;
+        if (custom) buildCustomShareInputs();
+        updateBalanceBar();
+        updateEqualPreview();
+    }
+
+    function submitSplit(form) {
+        if (splitType() === 'custom') {
+            var total = toCents(document.getElementById('total_amount').value), sum = 0;
+            document.querySelectorAll('#custom-shares-grid input').forEach(function (i) { sum += toCents(i.value); });
+            if (total !== sum) {
+                alert('Custom shares must add up exactly to the total bill.');
+                return false;
+            }
+        }
+        lockSubmit(form);
+        return true;
+    }
+
+    document.addEventListener('DOMContentLoaded', function () {
+        showPanel({{ panel | tojson }});
+        if (splitMode() === 'room') onRoomChanged(); else refreshSplit();
+    });
+</script>

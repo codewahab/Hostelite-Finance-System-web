@@ -26,7 +26,6 @@
                 <a href="/" class="nav-link {% if active_page == 'dashboard' %}active{% endif %}">Dashboard</a>
                 <a href="/expenses" class="nav-link {% if active_page == 'expenses' %}active{% endif %}">Expenses</a>
                 <a href="/money-owed" class="nav-link {% if active_page == 'money_owed' %}active{% endif %}">Money Owed</a>
-                <a href="/split-expense" class="nav-link {% if active_page == 'split' %}active{% endif %}">Split Bill</a>
                 <a href="/reports" class="nav-link {% if active_page == 'reports' %}active{% endif %}">Reports</a>
             </nav>
             <div class="nav-user-actions">
@@ -89,28 +88,6 @@
     {% endwith %}
 </div>
 
-<!-- Modal Dialog for Desktop WhatsApp PDF Sharing Fallback -->
-<div id="whatsapp-share-modal" class="modal-backdrop" style="display: none;" onclick="if(event.target===this) closeWhatsAppModal();">
-    <div class="modal-box">
-        <div class="modal-header">
-            <h3 id="modal-share-title" style="margin: 0; font-size: 16px; color: #0f172a;">PDF Downloaded & Ready to Share</h3>
-            <button type="button" class="modal-close" onclick="closeWhatsAppModal()">&times;</button>
-        </div>
-        <div class="modal-body" style="padding: 14px 0;">
-            <p style="margin: 0 0 10px 0; font-size: 14px; color: #334155;">
-                The PDF document <strong id="modal-filename-display">record.pdf</strong> has been downloaded to your computer.
-            </p>
-            <p style="margin: 0; font-size: 13px; color: #64748b; line-height: 1.5;">
-                Web browsers on desktop cannot automatically attach local files to WhatsApp Web. You can now attach the downloaded PDF directly in your WhatsApp chat.
-            </p>
-        </div>
-        <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 8px;">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="closeWhatsAppModal()">Done</button>
-            <a id="modal-wa-link" href="#" target="_blank" class="btn btn-whatsapp btn-sm" onclick="closeWhatsAppModal()">Open WhatsApp Chat</a>
-        </div>
-    </div>
-</div>
-
 <script>
     // Global Toast Notification Helper
     function dismissToast(toast) {
@@ -165,64 +142,6 @@
                 dismissToast(toast);
             }, duration);
         });
-    }
-
-    // WhatsApp PDF Sharing Helper (Web Share API with Desktop Fallback)
-    async function shareRecordPdf(pdfUrl, downloadUrl, fileName, title, summaryText) {
-        // Check if Web Share API with files is supported (mobile Chrome/Safari)
-        if (navigator.canShare && window.File) {
-            try {
-                showToast('Preparing PDF document for sharing...', 'info');
-                const response = await fetch(pdfUrl);
-                if (!response.ok) throw new Error('Failed to fetch PDF');
-                const blob = await response.blob();
-                const file = new File([blob], fileName, { type: 'application/pdf' });
-
-                if (navigator.canShare({ files: [file] })) {
-                    await navigator.share({
-                        files: [file],
-                        title: title,
-                        text: summaryText
-                    });
-                    showToast('PDF shared successfully!', 'success');
-                    return;
-                }
-            } catch (err) {
-                if (err.name !== 'AbortError') {
-                    console.warn('Native file share failed or not allowed, falling back to download:', err);
-                } else {
-                    return; // User cancelled
-                }
-            }
-        }
-
-        // Fallback for Desktop / unsupported browsers:
-        // 1. Download the PDF file to user device
-        const a = document.createElement('a');
-        a.href = downloadUrl;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-
-        // 2. Open transparent modal for WhatsApp chat
-        var modal = document.getElementById('whatsapp-share-modal');
-        var filenameDisplay = document.getElementById('modal-filename-display');
-        var waLink = document.getElementById('modal-wa-link');
-
-        if (modal && filenameDisplay && waLink) {
-            filenameDisplay.textContent = fileName;
-            var waUrl = "https://wa.me/?text=" + encodeURIComponent(summaryText);
-            waLink.href = waUrl;
-            modal.style.display = 'flex';
-        } else {
-            showToast('PDF downloaded! You can now attach it in WhatsApp.', 'success');
-        }
-    }
-
-    function closeWhatsAppModal() {
-        var modal = document.getElementById('whatsapp-share-modal');
-        if (modal) modal.style.display = 'none';
     }
 
     // Accessible Mobile Navigation Toggle Handler

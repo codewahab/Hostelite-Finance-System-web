@@ -35,7 +35,7 @@
         <section class="card budget-hero-card" aria-label="Monthly Budget Summary">
             <div class="budget-hero-header">
                 <div class="hero-primary-block">
-                    <span class="hero-label">Safe Daily Spending Limit</span>
+                    <span class="hero-label">Daily Spending Limit</span>
                     <div class="hero-primary-amount">
                         {% if allowance > 0 %}
                             {% if is_over_budget %}
@@ -53,12 +53,12 @@
                     <p class="hero-subtext">
                         {% if allowance > 0 %}
                             {% if is_over_budget %}
-                                Budget exceeded by {{ (remaining * -1) | rupees }}. Limit expenses for the remaining {{ days_remaining }} day{% if days_remaining != 1 %}s{% endif %}.
+                                You went over your budget by {{ (remaining * -1) | rupees }}. Try to pause spending for the next {{ days_remaining }} day{% if days_remaining != 1 %}s{% endif %}.
                             {% else %}
-                                Recommended safe spending pace for the next {{ days_remaining }} day{% if days_remaining != 1 %}s{% endif %} in this cycle.
+                                You can safely spend this amount each day for the next {{ days_remaining }} day{% if days_remaining != 1 %}s{% endif %}.
                             {% endif %}
                         {% else %}
-                            Set your monthly allowance to calculate your daily spending limit.
+                            Set your monthly allowance to see how much you can spend each day.
                         {% endif %}
                     </p>
                 </div>
@@ -94,9 +94,9 @@
                     <div class="supporting-metric-header">
                         <span class="supporting-label">Available Cash</span>
                         {% if available_cash < 0 %}
-                            <span class="badge badge-you-owe">Deficit</span>
+                            <span class="badge badge-you-owe">Short</span>
                         {% elif others_owe_you > 0 or you_owe_others > 0 %}
-                            <span class="badge badge-borrowed">Adjusted</span>
+                            <span class="badge badge-borrowed">With Debts</span>
                         {% else %}
                             <span class="badge badge-settled">Matches Budget</span>
                         {% endif %}
@@ -105,11 +105,11 @@
                         {{ available_cash | rupees }}
                     </p>
                     <span class="supporting-hint">
-                        Actual cash in hand
+                        Cash you actually have
                         {% if others_owe_you > 0 or you_owe_others > 0 %}
                             (incl. {% if you_owe_others > 0 %}+{{ you_owe_others | rupees }} borrowed{% endif %}{% if others_owe_you > 0 and you_owe_others > 0 %}, {% endif %}{% if others_owe_you > 0 %}-{{ others_owe_you | rupees }} lent{% endif %})
                         {% else %}
-                            (wallet & bank accounts)
+                            (cash &amp; bank accounts)
                         {% endif %}
                     </span>
                 </div>
@@ -199,9 +199,7 @@
 
                                 <div class="expense-right">
                                     <div class="expense-amount">{{ expense["amount"] | rupees }}</div>
-                                    <div class="expense-actions" style="display: flex; gap: 5px; align-items: center; flex-wrap: wrap;">
-                                        <a href="/expense/download-pdf/{{ expense.id }}" class="btn btn-sm btn-outline" title="Download PDF Receipt">PDF</a>
-                                        <button type="button" class="btn btn-sm btn-whatsapp" title="Share via WhatsApp" onclick="shareExpenseReceipt({{ expense.id }}, '{{ expense.name|replace("'", "\\'") }}', '{{ expense.amount }}', '{{ expense.category|replace("'", "\\'") }}', '{{ expense.date }}')">Share</button>
+                                    <div class="expense-actions">
                                         <a href="/edit-expense/{{ expense.id }}" class="btn btn-sm btn-edit">Edit</a>
                                         <a href="/delete-expense/{{ expense.id }}" class="btn btn-sm btn-delete" onclick="return confirm('Are you sure you want to delete this expense: {{ expense.name }} ({{ expense.amount | rupees }})?');">Delete</a>
                                     </div>
@@ -218,39 +216,39 @@
                     <div class="header-title-with-badge">
                         <h2>Money Owed</h2>
                         {% if pending_records_count > 0 %}
-                            <span class="badge badge-pending">{{ pending_records_count }} pending</span>
+                            <span class="badge badge-pending">{{ pending_records_count }} unpaid</span>
                         {% endif %}
                     </div>
                     <div class="header-actions">
-                        <a href="/money-owed" class="btn btn-secondary btn-sm">Open Ledger</a>
+                        <a href="/money-owed" class="btn btn-secondary btn-sm">View All</a>
                     </div>
                 </div>
 
                 <div class="card money-owed-dual-card">
                     <div class="money-owed-dual-row">
                         <div class="dual-metric">
-                            <span class="dual-label">Others Owe You</span>
+                            <span class="dual-label">Friends Owe You</span>
                             <p class="stat-number">{{ others_owe_you | rupees }}</p>
-                            <span class="card-subtext">Pending to collect</span>
+                            <span class="card-subtext">To get back</span>
                         </div>
                         <div class="dual-divider"></div>
                         <div class="dual-metric">
-                            <span class="dual-label">You Owe Others</span>
+                            <span class="dual-label">You Owe Friends</span>
                             <p class="stat-number">{{ you_owe_others | rupees }}</p>
-                            <span class="card-subtext">Pending to repay</span>
+                            <span class="card-subtext">To pay back</span>
                         </div>
                     </div>
 
-                    <!-- Mini Pending List Snapshot -->
+                    <!-- Mini Unpaid List Snapshot -->
                     <div class="money-owed-mini-list">
                         {% if pending_debts|length == 0 %}
                             <div class="empty-state-mini">
-                                <p class="text-muted">No pending debts or borrowed money right now.</p>
-                                <a href="/money-owed" class="btn btn-sm btn-outline" style="margin-top: 6px;">+ Record Transaction</a>
+                                <p class="text-muted">No unpaid debts or loans right now.</p>
+                                <a href="/money-owed" class="btn btn-sm btn-outline" style="margin-top: 6px;">+ Add Entry</a>
                             </div>
                         {% else %}
                             <div class="mini-debts-header">
-                                <span class="text-muted">Recent Pending Transactions</span>
+                                <span class="text-muted">Recent Unpaid Records</span>
                             </div>
                             <div class="mini-debts-items">
                                 {% for d in pending_debts %}
@@ -272,7 +270,7 @@
                                 {% endfor %}
                             </div>
                             <div class="mini-debts-footer">
-                                <a href="/money-owed" class="mini-debts-link">View all records & balances &rarr;</a>
+                                <a href="/money-owed" class="mini-debts-link">See full transaction history &rarr;</a>
                             </div>
                         {% endif %}
                     </div>
@@ -290,20 +288,6 @@
                 catInput.value = name;
                 catInput.focus();
             }
-        }
-
-        function shareExpenseReceipt(id, name, amount, category, date) {
-            var pdfUrl = '/expense/pdf/' + id;
-            var downloadUrl = '/expense/download-pdf/' + id;
-            var fileName = 'Expense_Receipt_' + id + '.pdf';
-            var subject = 'Expense Receipt: ' + name;
-            var text = 'Hostelite Finance — Expense Receipt\n' +
-                       'Item: ' + name + '\n' +
-                       'Amount: Rs. ' + Number(amount).toLocaleString() + '\n' +
-                       'Category: ' + category + '\n' +
-                       'Date: ' + date + '\n\n' +
-                       'PDF receipt has been downloaded to your device. Please find the attached PDF file.';
-            shareRecordPdf(pdfUrl, downloadUrl, fileName, subject, text);
         }
     </script>
 

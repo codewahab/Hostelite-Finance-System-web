@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hostelite Finance - {{ person }}</title>
+    <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
+    <link rel="apple-touch-icon" href="{{ url_for('static', filename='images/hostelite-logo.svg') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+    {% include 'nav.html' %}
+    {% from '_money_owed_macros.html' import txn_row with context %}
+    {% set here = request.path %}
+
+    <main class="container">
+
+        <div class="page-header-row">
+            <div>
+                <h1>{{ person }}</h1>
+                <p><a href="{{ url_for('money_owed') }}">&larr; Back to Money Owed</a></p>
+            </div>
+        </div>
+
+        <div class="card person-card {% if stats.net > 0 %}person-card-owed{% elif stats.net < 0 %}person-card-owing{% endif %}" style="margin-bottom: 20px;">
+            <div class="person-card-header">
+                <div>
+                    {% if stats.net > 0 %}
+                        <span class="badge badge-owe-you">Remaining: {{ person }} owes you {{ stats.net | rupees }}</span>
+                    {% elif stats.net < 0 %}
+                        <span class="badge badge-you-owe">Remaining: You owe {{ person }} {{ (stats.net * -1) | rupees }}</span>
+                    {% else %}
+                        <span class="badge badge-settled">All Paid</span>
+                    {% endif %}
+                </div>
+                {% if stats.pending_count > 0 %}
+                    {% set settle_all_msg = 'Mark all ' ~ stats.pending_count ~ ' unpaid record(s) with ' ~ person ~ ' as paid? They stay in the history.' %}
+                    <form method="POST" action="{{ url_for('settle_person_all', person_name=person) }}" class="inline-form" onsubmit='return confirm({{ settle_all_msg | tojson }});'>
+                        <button type="submit" class="btn btn-sm btn-outline">Mark All as Paid</button>
+                    </form>
+                {% endif %}
+            </div>
+            <div class="person-card-body">
+                <div class="person-substats">
+                    <div><small class="text-muted">They Owe Me:</small> <strong>{{ stats.they_owe | rupees }}</strong></div>
+                    <div><small class="text-muted">I Owe Them:</small> <strong>{{ stats.you_owe | rupees }}</strong></div>
+                    <div><small class="text-muted">Already Paid:</small> <strong>{{ stats.settled_total | rupees }}</strong></div>
+                    <div><small class="text-muted">Entries:</small> <strong>{{ stats.total_count }} ({{ stats.pending_count }} unpaid, {{ stats.settled_count }} paid)</strong></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="card form-card-wide" style="margin-bottom: 20px;">
+            <div class="card-header"><h3>Add Entry with {{ person }}</h3></div>
+            <form method="POST" class="ledger-form" onsubmit="var b=this.querySelector('button[type=submit]'); if(b){b.disabled=true;}">
+                <input type="hidden" name="entry_token" value="{{ entry_token }}">
+                <div class="form-grid-3">
+                    <div class="form-group">
+                        <label for="type">Who Owes Whom? *</label>
+                        <select id="type" name="type">
+                            <option value="they_owe_me">They owe me (I paid for them)</option>
+                            <option value="i_owe_them">I owe them (They paid for me)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="amount">Amount (Rs.) *</label>
+                        <input type="number" id="amount" name="amount" step="0.01" min="0.01" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="date">Date *</label>
+                        <input type="date" id="date" name="date" value="{{ today }}" required>
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div class="form-group">
+                        <label for="reason">Reason</label>
+                        <input type="text" id="reason" name="reason" maxlength="200" placeholder="e.g. Lunch, Loan">
+                    </div>
+                    <div class="form-group">
+                        <label for="note">Note</label>
+                        <input type="text" id="note" name="note" maxlength="1000">
+                    </div>
+                </div>
+                <button type="submit" class="btn btn-primary">Save Entry</button>
+            </form>
+        </div>
+
+        <div class="section-header">
+            <div>
+                <h2>Transaction History ({{ records|length }})</h2>
+                <small class="text-muted">Newest first. Paid records stay in your history.</small>
+            </div>
+        </div>
+
+        <div class="expenses">
+            {% for r in records %}
+                {{ txn_row(r, split_map, here, show_person=False) }}
+            {% endfor %}
+        </div>
+
+    </main>
+
+</body>
+</html>

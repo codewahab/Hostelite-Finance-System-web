@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Hostelite Finance - Reports & Analytics</title>
+    <title>Hostelite Finance - Monthly Reports</title>
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
     <link rel="apple-touch-icon" href="{{ url_for('static', filename='images/hostelite-logo.svg') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
@@ -17,8 +17,8 @@
 
         <div class="page-header-row">
             <div>
-                <h1>Spending Reports & Analytics</h1>
-                <p>Track spending patterns, share monthly reports, and download PDF summaries</p>
+                <h1>Monthly Reports</h1>
+                <p>See your expenses, budget, and money owed for any month, and download a PDF report</p>
             </div>
             <div class="header-actions">
                 <a href="/reports/download-pdf?month={{ selected_month }}" class="btn btn-outline btn-sm">Download PDF</a>
@@ -26,16 +26,27 @@
             </div>
         </div>
 
-        <!-- Month Selector & Sharing Actions Card -->
+        <!-- Month & Year Selector + Report Actions -->
         <div class="card filter-card" style="margin-bottom: 20px;">
             <div class="month-selection-row">
-                <form method="GET" action="/reports" class="month-filter-form" style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-                    <label for="month-select" style="font-weight: 600; color: #1e293b; font-size: 14px;">Select Report Month:</label>
-                    <select id="month-select" name="month" onchange="this.form.submit()" style="padding: 7px 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; background: #fff;">
-                        {% for m in available_months %}
-                            <option value="{{ m }}" {% if m == selected_month %}selected{% endif %}>{{ m }}</option>
-                        {% endfor %}
-                    </select>
+                <form method="GET" action="/reports" class="month-filter-form">
+                    <div class="month-filter-group">
+                        <label for="report-month">Month</label>
+                        <select id="report-month" name="month" onchange="this.form.submit()">
+                            {% for m in month_choices %}
+                                <option value="{{ m.num }}" {% if m.num == selected_month_num %}selected{% endif %}>{{ m.name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="month-filter-group">
+                        <label for="report-year">Year</label>
+                        <select id="report-year" name="year" onchange="this.form.submit()">
+                            {% for y in available_years %}
+                                <option value="{{ y }}" {% if y == selected_year %}selected{% endif %}>{{ y }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <noscript><button type="submit" class="btn btn-primary btn-sm">Show Report</button></noscript>
                 </form>
 
                 <div class="report-share-buttons" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
@@ -49,89 +60,90 @@
             </div>
         </div>
 
-        <!-- Monthly Overview Metrics for Selected Month -->
+        <!-- Monthly Overview Cards for Selected Month -->
         <div class="dashboard-grid">
             <div class="card">
-                <h3>Total Spent ({{ report_data.month_label }})</h3>
+                <h3>Total Expenses ({{ report_data.month_label }})</h3>
                 <p class="stat-number">{{ report_data.total_spent | rupees }}</p>
-                <span class="card-subtext">{{ report_data.expense_count }} expenses recorded</span>
+                <span class="card-subtext">{{ report_data.expense_count }} expense(s) added</span>
             </div>
 
             <div class="card">
-                <h3>Daily Average</h3>
+                <h3>Average Per Day</h3>
                 <p class="stat-number">{{ report_data.daily_average | rupees }}</p>
-                <span class="card-subtext">Avg spend per day in {{ report_data.month_label }}</span>
+                <span class="card-subtext">Average each day in {{ report_data.month_label }}</span>
             </div>
 
             <div class="card">
-                <h3>Monthly Allowance</h3>
+                <h3>Monthly Budget</h3>
                 <p class="stat-number">{{ report_data.allowance | rupees }}</p>
-                <span class="card-subtext">Fixed baseline budget</span>
+                <span class="card-subtext">Your budget for the month</span>
             </div>
 
             <div class="card">
-                <h3>Budget Balance</h3>
+                <h3>Money Left</h3>
                 <p class="stat-number {% if report_data.remaining < 0 %}text-danger{% else %}text-success{% endif %}">
                     {{ report_data.remaining | rupees }}
                 </p>
-                <span class="card-subtext">{% if report_data.remaining >= 0 %}Within budget{% else %}Over budget{% endif %}</span>
+                <span class="card-subtext">{% if report_data.remaining >= 0 %}Under limit{% else %}Over limit{% endif %}</span>
             </div>
         </div>
 
-        <!-- Visual Charts Section -->
+        <!-- Charts Section (based on selected month & year) -->
         {% if report_data.expense_count > 0 %}
             <div class="charts-grid">
 
-                <!-- 1. Spending by Category (Doughnut Chart) -->
+                <!-- 1. By Category -->
                 <div class="card chart-card">
                     <div class="card-header">
-                        <h3>Spending by Category ({{ report_data.month_label }})</h3>
+                        <h3>Expenses by Category ({{ report_data.month_label }})</h3>
                     </div>
                     <div class="chart-container">
                         <canvas id="categoryChart"></canvas>
                     </div>
                 </div>
 
-                <!-- 2. Spending by Payment Method (Doughnut Chart) -->
+                <!-- 2. By Payment Method -->
                 <div class="card chart-card">
                     <div class="card-header">
-                        <h3>Spending by Payment Method</h3>
+                        <h3>By Payment Method</h3>
                     </div>
                     <div class="chart-container">
                         <canvas id="paymentChart"></canvas>
                     </div>
                 </div>
 
-                <!-- 3. Recent Spending: Last 7 Days (Bar Chart) -->
-                <div class="card chart-card">
+                <!-- 3. Daily Spending across the Selected Month -->
+                <div class="card chart-card chart-card-wide">
                     <div class="card-header">
-                        <h3>Recent Spending (Last 7 Days)</h3>
+                        <h3>Daily Spending ({{ report_data.month_label }})</h3>
                     </div>
                     <div class="chart-container">
-                        <canvas id="recentSpendingChart"></canvas>
-                    </div>
-                </div>
-
-                <!-- 4. WhatsApp Summary Preview Box -->
-                <div class="card chart-card" style="display: flex; flex-direction: column;">
-                    <div class="card-header">
-                        <h3>WhatsApp Report Preview</h3>
-                    </div>
-                    <div class="whatsapp-preview-box" style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px; flex: 1; font-family: monospace; font-size: 12px; white-space: pre-wrap; color: #334155; line-height: 1.5; overflow-y: auto;">{{ whatsapp_summary }}</div>
-                    <div style="margin-top: 12px;">
-                        <a href="https://wa.me/?text={{ whatsapp_summary | urlencode }}" target="_blank" class="btn btn-whatsapp btn-sm" style="width: 100%; text-align: center;">
-                            Send via WhatsApp
-                        </a>
+                        <canvas id="dailySpendingChart"></canvas>
                     </div>
                 </div>
 
             </div>
         {% else %}
-            <div class="empty-state">
+            <div class="empty-state" style="margin-bottom: 24px;">
                 <p>No expenses found for {{ report_data.month_label }}.</p>
                 <a href="/add-expense" class="btn btn-primary">+ Add Expense</a>
             </div>
         {% endif %}
+
+        <!-- Money Owed Summary for Selected Month -->
+        <div class="card" style="margin-bottom: 24px;">
+            <div class="card-header">
+                <h2>Money Owed in {{ report_data.month_label }}</h2>
+                <a href="/money-owed" class="card-action">Open Money Owed</a>
+            </div>
+            <div class="person-substats">
+                <div><small class="text-muted">Friends Owe You (Unpaid):</small> <strong>{{ report_data.others_owe_you | rupees }}</strong></div>
+                <div><small class="text-muted">You Owe Friends (Unpaid):</small> <strong>{{ report_data.you_owe_others | rupees }}</strong></div>
+                <div><small class="text-muted">Paid This Month:</small> <strong>{{ report_data.settled_in_month | rupees }}</strong></div>
+                <div><small class="text-muted">Entries in {{ report_data.month_label }}:</small> <strong>{{ report_data.money_owed_count }}</strong></div>
+            </div>
+        </div>
 
         <!-- Detailed Breakdown Lists -->
         <div class="analytics-grid">
@@ -139,11 +151,11 @@
             <!-- Category Breakdown -->
             <div class="card">
                 <div class="card-header">
-                    <h2>Category Breakdown ({{ report_data.month_label }})</h2>
+                    <h2>By Category ({{ report_data.month_label }})</h2>
                 </div>
 
                 {% if report_data.category_stats|length == 0 %}
-                    <p class="text-muted">No expenses recorded for this month.</p>
+                    <p class="text-muted">No expenses for this month.</p>
                 {% else %}
                     <div class="breakdown-list">
                         {% for item in report_data.category_stats %}
@@ -166,11 +178,11 @@
             <!-- Payment Method Breakdown -->
             <div class="card">
                 <div class="card-header">
-                    <h2>Payment Method Breakdown</h2>
+                    <h2>By Payment Method</h2>
                 </div>
 
                 {% if report_data.payment_stats|length == 0 %}
-                    <p class="text-muted">No expenses recorded for this month.</p>
+                    <p class="text-muted">No expenses for this month.</p>
                 {% else %}
                     <div class="breakdown-list">
                         {% for item in report_data.payment_stats %}
@@ -200,11 +212,11 @@
         const categoryData = JSON.parse('{{ category_data_json | safe }}');
         const paymentLabels = JSON.parse('{{ payment_labels_json | safe }}');
         const paymentData = JSON.parse('{{ payment_data_json | safe }}');
-        const recentLabels = JSON.parse('{{ last_7_days_labels_json | safe }}');
-        const recentData = JSON.parse('{{ last_7_days_data_json | safe }}');
+        const dailyLabels = JSON.parse('{{ daily_labels_json | safe }}');
+        const dailyData = JSON.parse('{{ daily_data_json | safe }}');
 
         const chartColors = [
-            '#0284c7', '#10b981', '#f59e0b', '#ef4444', 
+            '#0284c7', '#10b981', '#f59e0b', '#ef4444',
             '#8b5cf6', '#06b6d4', '#ec4899', '#64748b'
         ];
 
@@ -212,7 +224,7 @@
             return 'Rs. ' + Number(val).toLocaleString();
         }
 
-        // 1. Spending by Category (Doughnut)
+        // 1. Expenses by Category (Doughnut)
         const ctxCat = document.getElementById('categoryChart');
         if (ctxCat) {
             new Chart(ctxCat, {
@@ -246,7 +258,7 @@
             });
         }
 
-        // 2. Spending by Payment Method (Doughnut)
+        // 2. Payment Method (Doughnut)
         const ctxPay = document.getElementById('paymentChart');
         if (ctxPay) {
             new Chart(ctxPay, {
@@ -280,19 +292,19 @@
             });
         }
 
-        // 3. Recent Spending: Last 7 Days (Bar)
-        const ctxRecent = document.getElementById('recentSpendingChart');
-        if (ctxRecent) {
-            new Chart(ctxRecent, {
+        // 3. Daily Spending across Selected Month (Bar)
+        const ctxDaily = document.getElementById('dailySpendingChart');
+        if (ctxDaily) {
+            new Chart(ctxDaily, {
                 type: 'bar',
                 data: {
-                    labels: recentLabels,
+                    labels: dailyLabels,
                     datasets: [{
-                        label: 'Daily Spending',
-                        data: recentData,
+                        label: 'Daily Expenses',
+                        data: dailyData,
                         backgroundColor: '#0284c7',
                         borderRadius: 4,
-                        maxBarThickness: 36
+                        maxBarThickness: 24
                     }]
                 },
                 options: {
@@ -319,7 +331,7 @@
                         },
                         x: {
                             grid: { display: false },
-                            ticks: { font: { size: 11 } }
+                            ticks: { font: { size: 11 }, maxRotation: 0, autoSkip: true }
                         }
                     }
                 }

@@ -15,8 +15,8 @@
     <main class="container">
 
         <div class="page-header">
-            <h1>Edit Money Owed Record</h1>
-            <p>Update transaction details, direction, or settlement status</p>
+            <h1>Edit Entry</h1>
+            <p>Update details, who owes whom, or whether it is paid</p>
         </div>
 
         {% if error %}
@@ -25,32 +25,40 @@
             </div>
         {% endif %}
 
+        {% if split %}
+            <div class="alert alert-info" style="margin-bottom: 16px;">
+                This entry came from the shared bill <strong>{{ split['title'] }}</strong>.
+                Changing it updates only this entry, not the shared bill itself.
+            </div>
+        {% endif %}
+
         <div class="card form-card">
             <form method="POST" action="/money-owed/edit/{{ record['id'] }}">
+                <input type="hidden" name="next" value="{{ back }}">
 
                 <div class="form-group">
-                    <label for="person">Person's Name *</label>
-                    <input type="text" id="person" name="person" value="{{ record['person'] }}" placeholder="e.g. Ali, Hamza, Saad" required>
+                    <label for="person">Friend's Name *</label>
+                    <input type="text" id="person" name="person" value="{{ record['person'] }}" maxlength="100" placeholder="e.g. Ali, Hamza, Saad" required>
                 </div>
 
                 <div class="form-group">
-                    <label for="type">Direction / Type *</label>
+                    <label for="type">Who Owes Whom? *</label>
                     <select id="type" name="type" required>
-                        <option value="they_owe_me" {% if record['type'] == 'they_owe_me' %}selected{% endif %}>They owe me (I paid or lent money)</option>
-                        <option value="i_owe_them" {% if record['type'] == 'i_owe_them' %}selected{% endif %}>I owe them (They paid or I borrowed money)</option>
+                        <option value="they_owe_me" {% if record['type'] == 'they_owe_me' %}selected{% endif %}>They owe me (I paid for them)</option>
+                        <option value="i_owe_them" {% if record['type'] == 'i_owe_them' %}selected{% endif %}>I owe them (They paid for me)</option>
                     </select>
                 </div>
 
                 <div class="form-group">
                     <label for="amount">Amount (Rs.) *</label>
-                    <input type="number" id="amount" name="amount" value="{{ record['amount'] }}" step="any" min="0.01" placeholder="e.g. 500" required>
+                    <input type="number" id="amount" name="amount" value="{{ record['amount'] }}" step="0.01" min="0.01" placeholder="e.g. 500" required>
                 </div>
 
                 <div class="form-group">
                     <label for="status">Status *</label>
                     <select id="status" name="status" required>
-                        <option value="Pending" {% if record['status'] == 'Pending' %}selected{% endif %}>Pending</option>
-                        <option value="Settled" {% if record['status'] == 'Settled' %}selected{% endif %}>Settled</option>
+                        <option value="Pending" {% if record['status'] == 'Pending' %}selected{% endif %}>Unpaid</option>
+                        <option value="Settled" {% if record['status'] == 'Settled' %}selected{% endif %}>Paid</option>
                     </select>
                 </div>
 
@@ -61,17 +69,17 @@
 
                 <div class="form-group">
                     <label for="reason">Reason / Purpose</label>
-                    <input type="text" id="reason" name="reason" value="{{ record['reason'] }}" placeholder="e.g. Dinner share, WiFi bill, Loan">
+                    <input type="text" id="reason" name="reason" value="{{ record['reason'] }}" maxlength="200" placeholder="e.g. Dinner share, WiFi bill, Loan">
                 </div>
 
                 <div class="form-group">
                     <label for="note">Optional Note</label>
-                    <textarea id="note" name="note" rows="3" placeholder="Additional details or repayment notes">{{ record['note'] }}</textarea>
+                    <textarea id="note" name="note" rows="3" maxlength="1000" placeholder="Additional details or repayment notes">{{ record['note'] }}</textarea>
                 </div>
 
                 <div class="form-buttons">
                     <button type="submit" class="btn btn-primary">Save Changes</button>
-                    <a href="/money-owed" class="btn btn-secondary">Cancel</a>
+                    <a href="{{ back }}" class="btn btn-secondary">Cancel</a>
                 </div>
 
             </form>

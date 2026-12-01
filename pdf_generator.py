@@ -26,23 +26,24 @@ def escape_pdf_text(text):
     text = text.encode("latin1", errors="replace").decode("latin1")
     return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
-def _build_pdf_stream(cmds):
-    """Compile PDF drawing commands into standard PDF 1.4 binary bytes."""
-    stream_str = "\n".join(cmds)
-    stream_bytes = stream_str.encode("latin1")
-    stream_len = len(stream_bytes)
-
-    font_obj = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
-    font_bold_obj = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>"
-
-    obj1 = "<< /Type /Catalog /Pages 2 0 R >>"
-    obj2 = "<< /Type /Pages /Kids [5 0 R] /Count 1 >>"
-    obj3 = font_obj
-    obj4 = font_bold_obj
-    obj5 = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>"
-    obj6 = f"<< /Length {stream_len} >>\nstream\n{stream_str}\nendstream"
-
-    objs = [obj1, obj2, obj3, obj4, obj5, obj6]
+def _build_pdf_document(pages):
+    """Compile one or more pages (each a list of drawing commands) into PDF 1.4 bytes."""
+    n = len(pages)
+    page_ids = [5 + 2 * i for i in range(n)]
+    objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [" + " ".join(f"{pid} 0 R" for pid in page_ids) + f"] /Count {n} >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+    ]
+    for i, cmds in enumerate(pages):
+        stream_str = "\n".join(cmds)
+        stream_len = len(stream_str.encode("latin1"))
+        objs.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {6 + 2 * i} 0 R >>"
+        )
+        objs.append(f"<< /Length {stream_len} >>\nstream\n{stream_str}\nendstream")
 
     out = io.BytesIO()
     out.write(b"%PDF-1.4\n")
@@ -58,6 +59,11 @@ def _build_pdf_stream(cmds):
 
     out.write(f"trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin1"))
     return out.getvalue()
+
+
+def _build_pdf_stream(cmds):
+    """Single-page convenience wrapper."""
+    return _build_pdf_document([cmds])
 
 
 # -------------------------------------------------------------
@@ -133,26 +139,26 @@ def generate_monthly_report_pdf(report_data):
     set_stroke_color(0.85, 0.90, 0.95)
     draw_rect(45, y_box, 505, 75, fill=True, stroke=True)
 
-    # Metric 1: Total Spent
-    draw_text(60, y_box + 50, "TOTAL SPENT", font="F2", size=8, r=0.4, g=0.45, b=0.55)
+    # Metric 1: Total Expenses
+    draw_text(60, y_box + 50, "TOTAL EXPENSES", font="F2", size=8, r=0.4, g=0.45, b=0.55)
     draw_text(60, y_box + 30, f"Rs. {int(total_spent):,}", font="F2", size=14, r=0.08, g=0.12, b=0.20)
-    draw_text(60, y_box + 14, f"{expense_count} total expenses", font="F1", size=8, r=0.5, g=0.55, b=0.6)
+    draw_text(60, y_box + 14, f"{expense_count} expense(s)", font="F1", size=8, r=0.5, g=0.55, b=0.6)
 
-    # Metric 2: Daily Average
-    draw_text(185, y_box + 50, "DAILY AVERAGE", font="F2", size=8, r=0.4, g=0.45, b=0.55)
-    draw_text(185, y_box + 30, f"Rs. {daily_average:,.1f}", font="F2", size=14, r=0.08, g=0.12, b=0.20)
-    draw_text(185, y_box + 14, "Avg spend per day", font="F1", size=8, r=0.5, g=0.55, b=0.6)
+    # Metric 2: Average Per Day
+    draw_text(185, y_box + 50, "AVERAGE PER DAY", font="F2", size=8, r=0.4, g=0.45, b=0.55)
+    draw_text(185, y_box + 30, f"Rs. {daily_average:,.2f}", font="F2", size=14, r=0.08, g=0.12, b=0.20)
+    draw_text(185, y_box + 14, "Average each day", font="F1", size=8, r=0.5, g=0.55, b=0.6)
 
-    # Metric 3: Allowance
-    draw_text(310, y_box + 50, "MONTHLY ALLOWANCE", font="F2", size=8, r=0.4, g=0.45, b=0.55)
+    # Metric 3: Monthly Budget
+    draw_text(310, y_box + 50, "MONTHLY BUDGET", font="F2", size=8, r=0.4, g=0.45, b=0.55)
     draw_text(310, y_box + 30, f"Rs. {int(allowance):,}" if allowance > 0 else "Not set", font="F2", size=14, r=0.08, g=0.12, b=0.20)
-    draw_text(310, y_box + 14, "Fixed baseline budget", font="F1", size=8, r=0.5, g=0.55, b=0.6)
+    draw_text(310, y_box + 14, "Budget for the month", font="F1", size=8, r=0.5, g=0.55, b=0.6)
 
-    # Metric 4: Budget Remaining
+    # Metric 4: Money Left
     rem_color = (0.05, 0.5, 0.25) if remaining >= 0 else (0.75, 0.1, 0.1)
-    draw_text(435, y_box + 50, "BUDGET REMAINING", font="F2", size=8, r=0.4, g=0.45, b=0.55)
+    draw_text(435, y_box + 50, "MONEY LEFT", font="F2", size=8, r=0.4, g=0.45, b=0.55)
     draw_text(435, y_box + 30, f"Rs. {int(remaining):,}", font="F2", size=14, r=rem_color[0], g=rem_color[1], b=rem_color[2])
-    draw_text(435, y_box + 14, "Within budget" if remaining >= 0 else "Over budget", font="F1", size=8, r=0.5, g=0.55, b=0.6)
+    draw_text(435, y_box + 14, "Under limit" if remaining >= 0 else "Over limit", font="F1", size=8, r=0.5, g=0.55, b=0.6)
 
     # Dividers between metrics
     set_stroke_color(0.85, 0.90, 0.95)
@@ -162,7 +168,7 @@ def generate_monthly_report_pdf(report_data):
 
     # 3. Category Breakdown Table
     curr_y = 635
-    draw_text(45, curr_y, "Spending by Category", font="F2", size=12, r=0.08, g=0.12, b=0.20)
+    draw_text(45, curr_y, "Expenses by Category", font="F2", size=12, r=0.08, g=0.12, b=0.20)
     curr_y -= 18
 
     # Table Header
@@ -170,7 +176,7 @@ def generate_monthly_report_pdf(report_data):
     set_stroke_color(0.80, 0.85, 0.90)
     draw_rect(45, curr_y - 5, 505, 20, fill=True, stroke=True)
     draw_text(55, curr_y, "Category", font="F2", size=9, r=0.2, g=0.25, b=0.35)
-    draw_text(260, curr_y, "Share of Spend", font="F2", size=9, r=0.2, g=0.25, b=0.35)
+    draw_text(260, curr_y, "% of Total", font="F2", size=9, r=0.2, g=0.25, b=0.35)
     draw_text_right(535, curr_y, "Amount (Rs.)", font="F2", size=9, r=0.2, g=0.25, b=0.35)
     curr_y -= 20
 
@@ -227,7 +233,7 @@ def generate_monthly_report_pdf(report_data):
     set_fill_color(0.059, 0.463, 0.431) # Teal 700
     draw_rect(x_right_card, y_dual + card_h - 2.5, card_w, 2.5, fill=True, stroke=False)
 
-    draw_text(x_right_card + 12, y_dual + 82, "Outstanding Balances (Money Owed)", font="F2", size=9.5, r=0.06, g=0.09, b=0.16)
+    draw_text(x_right_card + 12, y_dual + 82, "Money Owed (Remaining Amount)", font="F2", size=9.5, r=0.06, g=0.09, b=0.16)
 
     mo_y = y_dual + 58
     draw_text(x_right_card + 12, mo_y, "Friends Owe You:", font="F1", size=9, r=0.28, g=0.33, b=0.41)
@@ -246,278 +252,11 @@ def generate_monthly_report_pdf(report_data):
     draw_line(x_right_card + 10, mo_y + 12, x_right_card + card_w - 10, mo_y + 12, width=0.5)
 
     net_mo = others_owe_you - you_owe_others
-    draw_text(x_right_card + 12, mo_y, "Net Receivable Position:", font="F1", size=8, r=0.35, g=0.40, b=0.48)
+    draw_text(x_right_card + 12, mo_y, "Net Amount:", font="F1", size=8, r=0.35, g=0.40, b=0.48)
     net_str = f"+Rs. {int(net_mo):,}" if net_mo >= 0 else f"-Rs. {int(abs(net_mo)):,}"
     draw_text_right(x_right_card + card_w - 12, mo_y, net_str, font="F2", size=8.5, r=0.06, g=0.09, b=0.16)
 
     # 5. Footer Notice
-    draw_line(45, 50, 550, 50, width=0.5)
-    draw_text(45, 36, "Hostelite Finance - Built for Hostel Students", font="F1", size=8, r=0.5, g=0.55, b=0.6)
-    draw_text_right(550, 36, "Page 1 of 1", font="F1", size=8, r=0.5, g=0.55, b=0.6)
-
-    return _build_pdf_stream(cmds)
-
-
-# -------------------------------------------------------------
-# 2. Split Bill Record PDF
-# -------------------------------------------------------------
-def generate_split_bill_pdf(split_data):
-    """
-    Generate an individual Split Bill receipt/summary document in PDF format.
-    split_data dictionary:
-      - title, total_amount, payer, date, split_type, participants, breakdown, who_owes_whom
-    """
-    title = split_data.get("title", "Group Bill Split")
-    total_amount = float(split_data.get("total_amount", 0.0))
-    payer = split_data.get("payer", "You")
-    bill_date = split_data.get("date", datetime.today().strftime("%Y-%m-%d"))
-    split_type = split_data.get("split_type", "equal").title()
-    breakdown = split_data.get("breakdown", [])
-    who_owes_whom = split_data.get("who_owes_whom", [])
-    generated_date = datetime.today().strftime("%b %d, %Y")
-
-    cmds = []
-
-    def set_fill_color(r, g, b):
-        cmds.append(f"{r:.3f} {g:.3f} {b:.3f} rg")
-
-    def set_stroke_color(r, g, b):
-        cmds.append(f"{r:.3f} {g:.3f} {b:.3f} RG")
-
-    def draw_rect(x, y, w, h, fill=True, stroke=False):
-        cmds.append(f"{x:.1f} {y:.1f} {w:.1f} {h:.1f} re")
-        if fill and stroke:
-            cmds.append("b")
-        elif fill:
-            cmds.append("f")
-        elif stroke:
-            cmds.append("s")
-
-    def draw_line(x1, y1, x2, y2, width=1.0):
-        cmds.append(f"{width:.1f} w")
-        cmds.append(f"{x1:.1f} {y1:.1f} m {x2:.1f} {y2:.1f} l s")
-
-    def draw_text(x, y, text, font="F1", size=10, r=0.1, g=0.1, b=0.1):
-        clean = escape_pdf_text(text)
-        cmds.append("BT")
-        cmds.append(f"/{font} {size} Tf")
-        cmds.append(f"{r:.3f} {g:.3f} {b:.3f} rg")
-        cmds.append(f"{x:.1f} {y:.1f} Td")
-        cmds.append(f"({clean}) Tj")
-        cmds.append("ET")
-
-    def draw_text_right(right_x, y, text, font="F1", size=10, r=0.1, g=0.1, b=0.1):
-        clean = escape_pdf_text(text)
-        approx_w = len(clean) * (size * 0.52)
-        x = max(50.0, right_x - approx_w)
-        draw_text(x, y, clean, font, size, r, g, b)
-
-    # 1. Header Banner
-    set_fill_color(0.09, 0.13, 0.20)
-    draw_rect(0, 770, 595, 72, fill=True, stroke=False)
-
-    draw_text(45, 805, "HOSTELITE FINANCE", font="F2", size=15, r=1.0, g=1.0, b=1.0)
-    draw_text(45, 785, f"Split Bill Summary - {title}", font="F1", size=11, r=0.85, g=0.90, b=0.95)
-    draw_text_right(550, 795, f"Date: {bill_date}", font="F1", size=9, r=0.75, g=0.80, b=0.88)
-
-    # 2. Executive Details Card
-    y_box = 675
-    set_fill_color(0.972, 0.980, 0.988)
-    set_stroke_color(0.80, 0.84, 0.88)
-    draw_rect(45, y_box, 505, 75, fill=True, stroke=True)
-
-    # Metric 1: Total Bill
-    draw_text(60, y_box + 50, "TOTAL BILL", font="F2", size=8, r=0.4, g=0.45, b=0.55)
-    draw_text(60, y_box + 30, f"Rs. {int(total_amount):,}", font="F2", size=14, r=0.08, g=0.12, b=0.20)
-    draw_text(60, y_box + 14, f"{split_type} Split", font="F1", size=8, r=0.5, g=0.55, b=0.6)
-
-    # Metric 2: Paid by
-    draw_text(185, y_box + 50, "PAID BY", font="F2", size=8, r=0.4, g=0.45, b=0.55)
-    draw_text(185, y_box + 30, str(payer), font="F2", size=14, r=0.08, g=0.12, b=0.20)
-    draw_text(185, y_box + 14, "Settled full amount", font="F1", size=8, r=0.5, g=0.55, b=0.6)
-
-    # Metric 3: Participants Count
-    draw_text(310, y_box + 50, "PARTICIPANTS", font="F2", size=8, r=0.4, g=0.45, b=0.55)
-    draw_text(310, y_box + 30, f"{len(breakdown)} People", font="F2", size=14, r=0.08, g=0.12, b=0.20)
-    draw_text(310, y_box + 14, "Included in split", font="F1", size=8, r=0.5, g=0.55, b=0.6)
-
-    # Metric 4: Generated Date
-    draw_text(435, y_box + 50, "GENERATED ON", font="F2", size=8, r=0.4, g=0.45, b=0.55)
-    draw_text(435, y_box + 30, generated_date, font="F2", size=12, r=0.08, g=0.12, b=0.20)
-    draw_text(435, y_box + 14, "Official Receipt", font="F1", size=8, r=0.5, g=0.55, b=0.6)
-
-    # Dividers
-    draw_line(170, y_box + 10, 170, y_box + 65, width=0.8)
-    draw_line(295, y_box + 10, 295, y_box + 65, width=0.8)
-    draw_line(420, y_box + 10, 420, y_box + 65, width=0.8)
-
-    # 3. Individual Shares Table
-    curr_y = 635
-    draw_text(45, curr_y, "Individual Share Breakdown", font="F2", size=12, r=0.08, g=0.12, b=0.20)
-    curr_y -= 18
-
-    # Table Header
-    set_fill_color(0.93, 0.95, 0.97)
-    set_stroke_color(0.80, 0.85, 0.90)
-    draw_rect(45, curr_y - 5, 505, 20, fill=True, stroke=True)
-    draw_text(55, curr_y, "Participant", font="F2", size=9, r=0.2, g=0.25, b=0.35)
-    draw_text(250, curr_y, "Role / Participation", font="F2", size=9, r=0.2, g=0.25, b=0.35)
-    draw_text_right(535, curr_y, "Share (Rs.)", font="F2", size=9, r=0.2, g=0.25, b=0.35)
-    curr_y -= 20
-
-    for item in breakdown:
-        p_name = item.get("name", "Unknown")
-        p_share = float(item.get("share", 0.0))
-        is_payer = item.get("is_payer", False)
-
-        set_stroke_color(0.90, 0.92, 0.95)
-        draw_line(45, curr_y - 4, 550, curr_y - 4, width=0.5)
-
-        draw_text(55, curr_y, p_name, font="F1", size=9.5, r=0.1, g=0.15, b=0.25)
-        role_label = "Payer (Paid full bill)" if is_payer else "Participant"
-        draw_text(250, curr_y, role_label, font="F1", size=9, r=0.35, g=0.40, b=0.50)
-        draw_text_right(535, curr_y, f"Rs. {int(p_share):,}", font="F2", size=9.5, r=0.08, g=0.12, b=0.20)
-        curr_y -= 18
-
-    curr_y -= 15
-
-    # 4. Settlement & Who Owes Whom Box
-    draw_text(45, curr_y, "Settlement & Balances", font="F2", size=12, r=0.08, g=0.12, b=0.20)
-    curr_y -= 16
-
-    box_h = max(55, 24 + len(who_owes_whom) * 16)
-    set_fill_color(0.972, 0.980, 0.988)
-    set_stroke_color(0.80, 0.84, 0.88)
-    draw_rect(45, curr_y - box_h + 10, 505, box_h, fill=True, stroke=True)
-
-    # Subtle Teal Top Accent
-    set_fill_color(0.059, 0.463, 0.431)
-    draw_rect(45, curr_y + 8, 505, 2.5, fill=True, stroke=False)
-
-    w_y = curr_y - 8
-    if not who_owes_whom:
-        draw_text(60, w_y, "All shares were settled or paid by a single individual.", font="F1", size=9, r=0.4, g=0.45, b=0.55)
-    else:
-        for line in who_owes_whom:
-            draw_text(60, w_y, f"*  {line}", font="F2", size=9, r=0.10, g=0.25, b=0.35)
-            w_y -= 16
-
-    # Footer
-    draw_line(45, 50, 550, 50, width=0.5)
-    draw_text(45, 36, "Hostelite Finance - Built for Hostel Students", font="F1", size=8, r=0.5, g=0.55, b=0.6)
-    draw_text_right(550, 36, "Page 1 of 1", font="F1", size=8, r=0.5, g=0.55, b=0.6)
-
-    return _build_pdf_stream(cmds)
-
-
-# -------------------------------------------------------------
-# 3. Individual Expense Receipt PDF
-# -------------------------------------------------------------
-def generate_expense_pdf(expense_data, allowance_info=None):
-    """
-    Generate an individual expense receipt document in PDF format.
-    expense_data: dict with id, name, category, amount, date, payment_method, note
-    allowance_info: dict with amount, remaining
-    """
-    exp_name = expense_data.get("name", "Expense")
-    category = expense_data.get("category", "General")
-    amount = float(expense_data.get("amount", 0.0))
-    exp_date = expense_data.get("date", datetime.today().strftime("%Y-%m-%d"))
-    payment_method = expense_data.get("payment_method", "Cash")
-    note = expense_data.get("note", "").strip()
-    generated_date = datetime.today().strftime("%b %d, %Y")
-
-    cmds = []
-
-    def set_fill_color(r, g, b):
-        cmds.append(f"{r:.3f} {g:.3f} {b:.3f} rg")
-
-    def set_stroke_color(r, g, b):
-        cmds.append(f"{r:.3f} {g:.3f} {b:.3f} RG")
-
-    def draw_rect(x, y, w, h, fill=True, stroke=False):
-        cmds.append(f"{x:.1f} {y:.1f} {w:.1f} {h:.1f} re")
-        if fill and stroke:
-            cmds.append("b")
-        elif fill:
-            cmds.append("f")
-        elif stroke:
-            cmds.append("s")
-
-    def draw_line(x1, y1, x2, y2, width=1.0):
-        cmds.append(f"{width:.1f} w")
-        cmds.append(f"{x1:.1f} {y1:.1f} m {x2:.1f} {y2:.1f} l s")
-
-    def draw_text(x, y, text, font="F1", size=10, r=0.1, g=0.1, b=0.1):
-        clean = escape_pdf_text(text)
-        cmds.append("BT")
-        cmds.append(f"/{font} {size} Tf")
-        cmds.append(f"{r:.3f} {g:.3f} {b:.3f} rg")
-        cmds.append(f"{x:.1f} {y:.1f} Td")
-        cmds.append(f"({clean}) Tj")
-        cmds.append("ET")
-
-    def draw_text_right(right_x, y, text, font="F1", size=10, r=0.1, g=0.1, b=0.1):
-        clean = escape_pdf_text(text)
-        approx_w = len(clean) * (size * 0.52)
-        x = max(50.0, right_x - approx_w)
-        draw_text(x, y, clean, font, size, r, g, b)
-
-    # 1. Header Banner
-    set_fill_color(0.09, 0.13, 0.20)
-    draw_rect(0, 770, 595, 72, fill=True, stroke=False)
-
-    draw_text(45, 805, "HOSTELITE FINANCE", font="F2", size=15, r=1.0, g=1.0, b=1.0)
-    draw_text(45, 785, f"Expense Receipt - {exp_name}", font="F1", size=11, r=0.85, g=0.90, b=0.95)
-    draw_text_right(550, 795, f"Date: {exp_date}", font="F1", size=9, r=0.75, g=0.80, b=0.88)
-
-    # 2. Main Expense Card
-    y_box = 650
-    set_fill_color(0.972, 0.980, 0.988)
-    set_stroke_color(0.80, 0.84, 0.88)
-    draw_rect(45, y_box, 505, 100, fill=True, stroke=True)
-
-    # Accent top border
-    set_fill_color(0.059, 0.463, 0.431)
-    draw_rect(45, y_box + 97.5, 505, 2.5, fill=True, stroke=False)
-
-    draw_text(65, y_box + 70, "EXPENSE NAME", font="F2", size=8, r=0.4, g=0.45, b=0.55)
-    draw_text(65, y_box + 50, exp_name, font="F2", size=16, r=0.08, g=0.12, b=0.20)
-    draw_text(65, y_box + 30, f"Category: {category}", font="F1", size=9.5, r=0.3, g=0.35, b=0.45)
-    draw_text(65, y_box + 14, f"Payment Method: {payment_method}", font="F1", size=9, r=0.4, g=0.45, b=0.55)
-
-    draw_text_right(530, y_box + 68, "AMOUNT PAID", font="F2", size=8, r=0.4, g=0.45, b=0.55)
-    draw_text_right(530, y_box + 44, f"Rs. {int(amount):,}", font="F2", size=18, r=0.06, g=0.09, b=0.16)
-    draw_text_right(530, y_box + 22, f"Recorded on {exp_date}", font="F1", size=8.5, r=0.5, g=0.55, b=0.6)
-
-    # 3. Details / Notes Section
-    curr_y = 610
-    if note:
-        draw_text(45, curr_y, "Notes & Details", font="F2", size=11, r=0.08, g=0.12, b=0.20)
-        curr_y -= 14
-        set_fill_color(0.99, 1.0, 1.0)
-        set_stroke_color(0.88, 0.90, 0.93)
-        draw_rect(45, curr_y - 30, 505, 34, fill=True, stroke=True)
-        draw_text(55, curr_y - 18, note, font="F1", size=9, r=0.2, g=0.25, b=0.35)
-        curr_y -= 45
-
-    # 4. Budget Context Box (if allowance configured)
-    if allowance_info and allowance_info.get("amount", 0) > 0:
-        al_amt = float(allowance_info.get("amount", 0))
-        rem = float(allowance_info.get("remaining", 0))
-        draw_text(45, curr_y, "Monthly Budget Context", font="F2", size=11, r=0.08, g=0.12, b=0.20)
-        curr_y -= 14
-        set_fill_color(0.96, 0.98, 1.0)
-        set_stroke_color(0.85, 0.90, 0.95)
-        draw_rect(45, curr_y - 40, 505, 45, fill=True, stroke=True)
-
-        draw_text(60, curr_y - 18, "Monthly Allowance:", font="F1", size=9, r=0.3, g=0.35, b=0.45)
-        draw_text(180, curr_y - 18, f"Rs. {int(al_amt):,}", font="F2", size=9, r=0.08, g=0.12, b=0.20)
-
-        draw_text(300, curr_y - 18, "Budget Remaining:", font="F1", size=9, r=0.3, g=0.35, b=0.45)
-        draw_text(420, curr_y - 18, f"Rs. {int(rem):,}", font="F2", size=9, r=0.059, g=0.463, b=0.431 if rem >= 0 else 0.75)
-
-    # Footer
     draw_line(45, 50, 550, 50, width=0.5)
     draw_text(45, 36, "Hostelite Finance - Built for Hostel Students", font="F1", size=8, r=0.5, g=0.55, b=0.6)
     draw_text_right(550, 36, "Page 1 of 1", font="F1", size=8, r=0.5, g=0.55, b=0.6)

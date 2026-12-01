@@ -102,9 +102,7 @@
 
                         <div class="expense-right">
                             <div class="expense-amount">{{ exp["amount"] | rupees }}</div>
-                            <div class="expense-actions" style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
-                                <a href="/expense/download-pdf/{{ exp.id }}" class="btn btn-sm btn-outline" title="Download PDF Receipt">PDF</a>
-                                <button type="button" class="btn btn-sm btn-whatsapp" title="Share via WhatsApp" onclick="shareExpenseReceipt({{ exp.id }}, '{{ exp.name|replace("'", "\\'") }}', '{{ exp.amount }}', '{{ exp.category|replace("'", "\\'") }}', '{{ exp.date }}')">Share</button>
+                            <div class="expense-actions">
                                 <a href="/edit-expense/{{ exp.id }}" class="btn btn-sm btn-edit">Edit</a>
                                 <a href="/delete-expense/{{ exp.id }}" class="btn btn-sm btn-delete" onclick="return confirm('Are you sure you want to delete expense: {{ exp.name }} ({{ exp.amount | rupees }})?');">Delete</a>
                             </div>
@@ -115,21 +113,5 @@
         </div>
 
     </main>
-
-    <script>
-        function shareExpenseReceipt(id, name, amount, category, date) {
-            var pdfUrl = '/expense/pdf/' + id;
-            var downloadUrl = '/expense/download-pdf/' + id;
-            var fileName = 'Expense_Receipt_' + id + '.pdf';
-            var subject = 'Expense Receipt: ' + name;
-            var text = 'Hostelite Finance — Expense Receipt\n' +
-                       'Item: ' + name + '\n' +
-                       'Amount: Rs. ' + Number(amount).toLocaleString() + '\n' +
-                       'Category: ' + category + '\n' +
-                       'Date: ' + date + '\n\n' +
-                       'PDF receipt has been downloaded to your device. Please find the attached PDF file.';
-            shareRecordPdf(pdfUrl, downloadUrl, fileName, subject, text);
-        }
-    </script>
 </body>
 </html>

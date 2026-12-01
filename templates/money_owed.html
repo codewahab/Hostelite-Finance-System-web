@@ -11,32 +11,35 @@
 <body>
 
     {% include 'nav.html' %}
+    {% from '_money_owed_macros.html' import txn_row with context %}
+    {% set here = request.full_path.rstrip('?') %}
 
     <main class="container">
 
         <div class="page-header-row">
             <div>
                 <h1>Money Owed</h1>
-                <p>Track shared bills, money lent to roommates, and borrowed cash in one unified ledger</p>
+                <p>Keep track of shared bills, lent money, borrowed cash, and payments in one place</p>
+            </div>
+            <div class="header-actions">
+                <a href="{{ url_for('money_owed', panel='split') }}#mo-panels" class="btn btn-primary btn-sm" data-open-panel="split">Split a Bill</a>
             </div>
         </div>
 
-        {% if error %}
-            <div class="alert alert-danger">
-                {{ error }}
-            </div>
+        {% if error is defined and error %}
+            <div class="alert alert-danger">{{ error }}</div>
         {% endif %}
 
-        <!-- In-App Contextual Alerts -->
+        <!-- Reminders -->
         {% if you_owe_others > 0 %}
             <div class="alert alert-warning" style="margin-bottom: 16px;">
-                <strong>Debt Obligation:</strong> You currently owe friends a total of <strong>{{ you_owe_others | rupees }}</strong> across {{ people_you_owe_count }} person(s).
+                <strong>Money You Owe:</strong> You owe a remaining amount of <strong>{{ you_owe_others | rupees }}</strong> to {{ people_you_owe_count }} person(s).
             </div>
         {% endif %}
 
         {% if others_owe_you > 0 and you_owe_others == 0 %}
             <div class="alert alert-info" style="margin-bottom: 16px;">
-                <strong>Receivables:</strong> Roommates currently owe you a total of <strong>{{ others_owe_you | rupees }}</strong> across {{ people_who_owe_me_count }} person(s).
+                <strong>Friends Owe You:</strong> Friends owe you a remaining amount of <strong>{{ others_owe_you | rupees }}</strong> across {{ people_who_owe_me_count }} person(s).
             </div>
         {% endif %}
 
@@ -45,52 +48,47 @@
             <div class="card">
                 <h3>They Owe You</h3>
                 <p class="stat-number">{{ others_owe_you | rupees }}</p>
-                <span class="card-subtext">Pending money to collect</span>
+                <span class="card-subtext">Remaining amount to get back</span>
             </div>
-
             <div class="card">
                 <h3>You Owe Them</h3>
                 <p class="stat-number">{{ you_owe_others | rupees }}</p>
-                <span class="card-subtext">Pending debt to pay back</span>
+                <span class="card-subtext">Remaining amount to pay back</span>
             </div>
-
             <div class="card">
                 <h3>People Who Owe You</h3>
                 <p class="stat-number">{{ people_who_owe_me_count }}</p>
-                <span class="card-subtext">Friends with outstanding debt to you</span>
+                <span class="card-subtext">Friends who still owe you</span>
             </div>
-
             <div class="card">
                 <h3>People You Owe</h3>
                 <p class="stat-number">{{ people_you_owe_count }}</p>
-                <span class="card-subtext">Friends you need to repay</span>
+                <span class="card-subtext">Friends you still need to pay</span>
             </div>
-
             <div class="card">
-                <h3>Pending Records</h3>
+                <h3>Unpaid</h3>
                 <p class="stat-number">{{ pending_count }}</p>
-                <span class="card-subtext">Active transactions</span>
+                <span class="card-subtext">Still waiting to be paid</span>
             </div>
-
             <div class="card">
-                <h3>Settled Records</h3>
+                <h3>Paid</h3>
                 <p class="stat-number text-muted">{{ settled_count }}</p>
-                <span class="card-subtext">Total settled: {{ settled_total | rupees }}</span>
+                <span class="card-subtext">Total paid: {{ settled_total | rupees }}</span>
             </div>
         </div>
 
-        <!-- Grouped Balances by Person Section -->
+        <!-- Summary by Person: every person appears exactly once -->
         <div class="section-header">
             <div>
-                <h2>Balances by Person ({{ grouped_by_person|length }})</h2>
-                <small class="text-muted">Net balances and transaction summaries</small>
+                <h2>Summary by Person ({{ grouped_by_person|length }})</h2>
+                <small class="text-muted">Open someone's page to see their full transaction history and mark payments</small>
             </div>
         </div>
 
         <div class="person-cards-grid">
             {% if grouped_by_person|length == 0 %}
                 <div class="empty-state" style="grid-column: 1 / -1;">
-                    <p>No person records yet. Add a transaction below to start tracking balances.</p>
+                    <p>No people added yet. Add an entry or split a bill below to get started.</p>
                 </div>
             {% else %}
                 {% for g in grouped_by_person %}
@@ -99,11 +97,11 @@
                             <div>
                                 <h3 class="person-name">{{ g.display_name }}</h3>
                                 {% if g.net > 0 %}
-                                    <span class="badge badge-owe-you">Net: Owes you {{ g.net | rupees }}</span>
+                                    <span class="badge badge-owe-you">Remaining: Owes you {{ g.net | rupees }}</span>
                                 {% elif g.net < 0 %}
-                                    <span class="badge badge-you-owe">Net: You owe {{ (g.net * -1) | rupees }}</span>
+                                    <span class="badge badge-you-owe">Remaining: You owe {{ (g.net * -1) | rupees }}</span>
                                 {% else %}
-                                    <span class="badge badge-settled">Net: Settled / Even</span>
+                                    <span class="badge badge-settled">All Paid</span>
                                 {% endif %}
                             </div>
                         </div>
@@ -112,82 +110,79 @@
                             <div class="person-substats">
                                 <div><small class="text-muted">They Owe:</small> <strong>{{ g.they_owe | rupees }}</strong></div>
                                 <div><small class="text-muted">You Owe:</small> <strong>{{ g.you_owe | rupees }}</strong></div>
-                                <div><small class="text-muted">Settled:</small> <strong>{{ g.settled_total | rupees }}</strong></div>
+                                <div><small class="text-muted">Already Paid:</small> <strong>{{ g.settled_total | rupees }}</strong></div>
+                                <div><small class="text-muted">Entries:</small> <strong>{{ g.records|length }}</strong></div>
                             </div>
                         </div>
 
                         <div class="person-card-footer">
-                            <a href="/money-owed?person={{ g.display_name }}" class="btn btn-sm btn-secondary">
-                                View Records ({{ g.records|length }})
-                            </a>
+                            <a href="{{ url_for('person_detail', person_name=g.display_name) }}" class="btn btn-sm btn-secondary">View History</a>
                         </div>
                     </div>
                 {% endfor %}
             {% endif %}
         </div>
 
-        <!-- Add Money Owed Form -->
-        <div class="card form-card-wide" style="margin-top: 25px;">
-            <div class="card-header">
-                <h3>Record New Transaction</h3>
+        {% include '_money_owed_panels.html' %}
+
+        <!-- Shared Bills -->
+        <div class="section-header" style="margin-top: 30px;">
+            <div>
+                <h2>Shared Bills ({{ shared_expenses|length }})</h2>
+                <small class="text-muted">Deleting a shared bill removes its unpaid entries; anything already paid stays in your history</small>
             </div>
-            <form method="POST" action="/money-owed" class="ledger-form" onsubmit="preventDoubleSubmit(this);">
-                <div class="form-grid-3">
-                    <div class="form-group">
-                        <label for="person">Person's Name *</label>
-                        <input type="text" id="person" name="person" placeholder="e.g. Ali, Hamza, Saad" required>
-                    </div>
+        </div>
 
-                    <div class="form-group">
-                        <label for="type">Transaction Type *</label>
-                        <select id="type" name="type" required>
-                            <option value="they_owe_me" selected>They owe me (I paid or lent money)</option>
-                            <option value="i_owe_them">I owe them (They paid or I borrowed money)</option>
-                        </select>
+        <div class="expenses">
+            {% if shared_expenses|length == 0 %}
+                <div class="empty-state"><p>No shared bills yet. Use the "Split a Bill" tab above.</p></div>
+            {% else %}
+                {% for s in shared_expenses %}
+                    <div class="expense-card" id="shared-{{ s['id'] }}">
+                        <div class="expense-main">
+                            <div class="expense-title-row">
+                                <h3 class="expense-name">{{ s['title'] }}</h3>
+                                <span class="badge badge-owe-you">{{ s.get('split_type', 'equal') | capitalize }} split</span>
+                            </div>
+                            <p class="expense-meta">
+                                Date: {{ s['date'] }} &bull; Paid by: <strong>{{ s['payer'] }}</strong> &bull;
+                                {{ s['pending_count'] }} unpaid / {{ s['settled_count'] }} paid
+                            </p>
+                            <div class="split-history-lines">
+                                {% for line in s.get('who_owes_whom', []) %}
+                                    <span class="history-tag">{{ line }}</span>
+                                {% endfor %}
+                            </div>
+                        </div>
+                        <div class="expense-right">
+                            <div class="expense-amount">{{ s['total_amount'] | rupees }}</div>
+                            <div class="expense-actions">
+                                {% set split_confirm = "Delete shared bill '" ~ s['title'] ~ "'? Its unpaid entries and your share expense will be removed; paid entries stay in history." %}
+                                <form method="POST" action="/money-owed/split/{{ s['id'] }}/delete" class="inline-form" onsubmit='return confirm({{ split_confirm | tojson }});'>
+                                    <button type="submit" class="btn btn-sm btn-delete">Delete</button>
+                                </form>
+                            </div>
+                        </div>
                     </div>
-
-                    <div class="form-group">
-                        <label for="amount">Amount (Rs.) *</label>
-                        <input type="number" id="amount" name="amount" step="any" min="0.01" placeholder="e.g. 500" required>
-                    </div>
-                </div>
-
-                <div class="form-grid-3">
-                    <div class="form-group">
-                        <label for="date">Date *</label>
-                        <input type="date" id="date" name="date" value="{{ today }}" required>
-                    </div>
-
-                    <div class="form-group">
-                        <label for="reason">Reason / Purpose</label>
-                        <input type="text" id="reason" name="reason" placeholder="e.g. Dinner share, WiFi bill, Book loan">
-                    </div>
-
-                    <div class="form-group">
-                        <label for="note">Optional Note</label>
-                        <input type="text" id="note" name="note" placeholder="e.g. Will settle after weekend">
-                    </div>
-                </div>
-
-                <button type="submit" class="btn btn-primary btn-sm" id="save-debt-btn">Save Record</button>
-            </form>
+                {% endfor %}
+            {% endif %}
         </div>
 
         <!-- Search & Filter Bar -->
-        <div class="card filter-card">
+        <div class="card filter-card" style="margin-top: 30px;">
             <form method="GET" action="/money-owed">
                 <div class="filter-grid">
                     <div class="form-group" style="margin-bottom: 0;">
-                        <label for="q">Search Records</label>
+                        <label for="q">Search History</label>
                         <input type="text" id="q" name="q" value="{{ q }}" placeholder="Search by name, reason, note...">
                     </div>
 
                     <div class="form-group" style="margin-bottom: 0;">
-                        <label for="status">Filter by Status</label>
+                        <label for="status">Status</label>
                         <select id="status" name="status">
-                            <option value="All" {% if status_filter == 'All' %}selected{% endif %}>All Records</option>
-                            <option value="Pending" {% if status_filter == 'Pending' %}selected{% endif %}>Pending Only</option>
-                            <option value="Settled" {% if status_filter == 'Settled' %}selected{% endif %}>Settled Only</option>
+                            <option value="All" {% if status_filter == 'All' %}selected{% endif %}>All</option>
+                            <option value="Pending" {% if status_filter == 'Pending' %}selected{% endif %}>Unpaid Only</option>
+                            <option value="Settled" {% if status_filter == 'Settled' %}selected{% endif %}>Paid Only</option>
                         </select>
                     </div>
 
@@ -205,16 +200,16 @@
             </form>
         </div>
 
-        <!-- Records List -->
+        <!-- Transaction History -->
         <div class="section-header">
             <div>
                 <h2>
-                    Transactions
+                    Transaction History
                     {% if person_filter %}for {{ person_filter|capitalize }}{% endif %}
                     ({{ records|length }}{% if records|length != total_records_count %} of {{ total_records_count }}{% endif %})
                 </h2>
                 {% if person_filter %}
-                    <small class="text-muted"><a href="/money-owed">&larr; Show all people</a></small>
+                    <small class="text-muted"><a href="/money-owed">&larr; Show everyone</a></small>
                 {% endif %}
             </div>
         </div>
@@ -222,53 +217,14 @@
         <div class="expenses">
             {% if records|length == 0 %}
                 <div class="empty-state">
-                    <p>No money owed records found.</p>
+                    <p>No entries found.</p>
                     {% if q or status_filter != 'All' or person_filter %}
                         <a href="/money-owed" class="btn btn-secondary">Clear Filter</a>
                     {% endif %}
                 </div>
             {% else %}
                 {% for r in records %}
-                    <div class="expense-card {% if r['status'] == 'Settled' %}expense-card-settled{% endif %}">
-                        <div class="expense-main">
-                            <div class="expense-title-row">
-                                <h3 class="expense-name">{{ r["person"] }}</h3>
-                                {% if r["type"] == "they_owe_me" %}
-                                    <span class="badge badge-owe-you">They Owe You</span>
-                                {% else %}
-                                    <span class="badge badge-you-owe">You Owe Them</span>
-                                {% endif %}
-
-                                {% if r["status"] == "Settled" %}
-                                    <span class="badge badge-settled">Settled</span>
-                                {% else %}
-                                    <span class="badge badge-pending">Pending</span>
-                                {% endif %}
-                            </div>
-
-                            <p class="expense-meta">
-                                <strong>Reason:</strong> {{ r.get("reason", "General") }} &bull;
-                                <strong>Date:</strong> {{ r["date"] }}
-                            </p>
-
-                            {% if r["note"] and r["note"] != "-" %}
-                                <p class="expense-note">Note: {{ r["note"] }}</p>
-                            {% endif %}
-                        </div>
-
-                        <div class="expense-right">
-                            <div class="expense-amount {% if r['type'] == 'they_owe_me' %}text-success{% else %}text-danger{% endif %}">
-                                {% if r['type'] == 'they_owe_me' %}+{% else %}-{% endif %}{{ r["amount"] | rupees }}
-                            </div>
-                            <div class="expense-actions">
-                                <a href="/money-owed/edit/{{ r['id'] }}" class="btn btn-sm btn-edit">Edit</a>
-                                <a href="/money-owed/toggle/{{ r['id'] }}" class="btn btn-sm btn-outline">
-                                    {% if r['status'] == 'Settled' %}Mark Pending{% else %}Mark Settled{% endif %}
-                                </a>
-                                <a href="/money-owed/delete/{{ r['id'] }}" class="btn btn-sm btn-delete" onclick="return confirm('Delete transaction with {{ r.person }} ({{ r.amount | rupees }})?');">Delete</a>
-                            </div>
-                        </div>
-                    </div>
+                    {{ txn_row(r, split_map, here) }}
                 {% endfor %}
             {% endif %}
         </div>
@@ -276,17 +232,14 @@
     </main>
 
     <script>
-        function preventDoubleSubmit(form) {
-            var btn = form.querySelector('button[type="submit"]');
-            if (btn) {
-                btn.disabled = true;
-                btn.textContent = 'Saving...';
-                setTimeout(function() {
-                    btn.disabled = false;
-                    btn.textContent = 'Save Record';
-                }, 3000);
-            }
-        }
+        document.querySelectorAll('[data-open-panel]').forEach(function (a) {
+            a.addEventListener('click', function (ev) {
+                ev.preventDefault();
+                showPanel(a.dataset.openPanel);
+                var el = document.getElementById('mo-panels');
+                if (el) el.scrollIntoView({behavior: 'smooth', block: 'start'});
+            });
+        });
     </script>
 
 </body>

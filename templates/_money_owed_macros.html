@@ -1,0 +1,66 @@
+{# Shared Money Owed transaction row. Used by the main Transaction History and each person's page. #}
+{% macro txn_row(r, split_map, next_url, show_person=True) %}
+{% set shared = split_map.get(r['split_id']) if r.get('split_id') else none %}
+<div class="expense-card {% if r['status'] == 'Settled' %}expense-card-settled{% endif %}">
+    <div class="expense-main">
+        <div class="expense-title-row">
+            <h3 class="expense-name">
+                {% if show_person %}
+                    <a href="{{ url_for('person_detail', person_name=r['person']) }}" class="person-link">{{ r['person'] }}</a>
+                {% else %}
+                    {{ r.get('reason') or 'General' }}
+                {% endif %}
+            </h3>
+            {% if r['type'] == 'they_owe_me' %}
+                <span class="badge badge-owe-you">They Owe Me</span>
+            {% else %}
+                <span class="badge badge-you-owe">I Owe Them</span>
+            {% endif %}
+            {% if r['status'] == 'Settled' %}
+                <span class="badge badge-settled">Paid</span>
+            {% else %}
+                <span class="badge badge-pending">Unpaid</span>
+            {% endif %}
+            {% if shared %}
+                <a href="{{ url_for('money_owed') }}#shared-{{ shared['id'] }}" class="badge badge-shared" title="From a shared bill">Shared: {{ shared['title'] }}</a>
+            {% endif %}
+        </div>
+
+        <p class="expense-meta">
+            {% if show_person %}<strong>Reason:</strong> {{ r.get('reason') or 'General' }} &bull;{% endif %}
+            <strong>Date:</strong> {{ r['date'] }}
+        </p>
+        {% if r['note'] and r['note'] != '-' %}
+            <p class="expense-note">Note: {{ r['note'] }}</p>
+        {% endif %}
+    </div>
+
+    <div class="expense-right">
+        <div class="expense-amount {% if r['type'] == 'they_owe_me' %}text-success{% else %}text-danger{% endif %}">
+            {% if r['type'] == 'they_owe_me' %}+{% else %}-{% endif %}{{ r['amount'] | rupees }}
+        </div>
+        <div class="expense-actions">
+            <a href="/money-owed/edit/{{ r['id'] }}?next={{ next_url | urlencode }}" class="btn btn-sm btn-edit">Edit</a>
+            {% if r['status'] == 'Pending' %}
+                <form method="POST" action="/money-owed/settle/{{ r['id'] }}" class="settle-form">
+                    <input type="hidden" name="next" value="{{ next_url }}">
+                    <input type="hidden" name="settle_token" value="{{ new_form_token() }}">
+                    <input type="number" name="amount" class="settle-amount" step="0.01" min="0.01" max="{{ r['amount'] }}"
+                           placeholder="Paid some" title="Leave blank if paid in full ({{ r['amount'] | rupees }})" aria-label="Paid some (leave blank if paid in full)">
+                    <button type="submit" class="btn btn-sm btn-outline">Mark as Paid</button>
+                </form>
+            {% else %}
+                <form method="POST" action="/money-owed/reopen/{{ r['id'] }}" class="inline-form">
+                    <input type="hidden" name="next" value="{{ next_url }}">
+                    <button type="submit" class="btn btn-sm btn-outline">Mark Unpaid</button>
+                </form>
+            {% endif %}
+            {% set confirm_msg = 'Delete this ' ~ (r['amount'] | rupees) ~ ' entry with ' ~ r['person'] ~ '? This cannot be undone.' %}
+            <form method="POST" action="/money-owed/delete/{{ r['id'] }}" class="inline-form" onsubmit='return confirm({{ confirm_msg | tojson }});'>
+                <input type="hidden" name="next" value="{{ next_url }}">
+                <button type="submit" class="btn btn-sm btn-delete">Delete</button>
+            </form>
+        </div>
+    </div>
+</div>
+{% endmacro %}
